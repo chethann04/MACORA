@@ -13,3 +13,4 @@ macora-windows.workspace = true
 tracing.workspace = true
 windows-core.workspace = true
 windows.workspace = true
+windows-numerics = "0.101.0"
