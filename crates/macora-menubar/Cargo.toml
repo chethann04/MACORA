@@ -1,0 +1,15 @@
+[package]
+name = "macora-menubar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Module C: Tier 1 Native Win32/Direct2D/DirectComposition Top Menu Bar for Project MACORA."
+
+[dependencies]
+macora-config.workspace = true
+macora-core.workspace = true
+macora-windows.workspace = true
+tracing.workspace = true
+windows-core.workspace = true
+windows.workspace = true

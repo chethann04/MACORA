@@ -1,0 +1,15 @@
+[package]
+name = "macora-dock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Module B: Tier 1 Native Win32/Direct2D/DirectComposition Floating Dock for Project MACORA."
+
+[dependencies]
+macora-config.workspace = true
+macora-core.workspace = true
+macora-windows.workspace = true
+tracing.workspace = true
+windows-core.workspace = true
+windows.workspace = true

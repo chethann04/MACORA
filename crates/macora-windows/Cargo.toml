@@ -1,0 +1,14 @@
+[package]
+name = "macora-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Documented Win32, DWM, Direct2D, DirectWrite, DirectComposition, AppBar, DPI, Power, Audio, Tray, Hotkey, and Shell wrappers for Project MACORA."
+
+[dependencies]
+macora-config.workspace = true
+macora-core.workspace = true
+tracing.workspace = true
+windows-core.workspace = true
+windows.workspace = true

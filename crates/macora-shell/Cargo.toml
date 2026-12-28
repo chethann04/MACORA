@@ -1,0 +1,21 @@
+[package]
+name = "macora-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Project MACORA desktop companion shell daemon (Module A orchestrator)."
+
+[[bin]]
+name = "macora-shell"
+path = "src/main.rs"
+
+[dependencies]
+macora-config.workspace = true
+macora-core.workspace = true
+macora-windows.workspace = true
+macora-dock.workspace = true
+macora-menubar.workspace = true
+tracing.workspace = true
+windows-core.workspace = true
+windows.workspace = true
