@@ -45,7 +45,7 @@ mod imp {
     use crate::dwm::is_window_cloaked;
     use crate::error::WinError;
     use std::ffi::c_void;
-    use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, RECT};
+    use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -61,6 +61,15 @@ mod imp {
     };
     use windows_core::{BOOL, PCWSTR, PWSTR};
 
+    unsafe extern "system" fn default_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
     /// Register a window class for a MACORA Tier 1 shell window.
     pub fn register_window_class(class_name: &str, wnd_proc: WNDPROC) -> Result<(), WinError> {
         let wide = to_wide_null(class_name);
@@ -70,7 +79,7 @@ mod imp {
             let wc = WNDCLASSEXW {
                 cbSize: core::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: wnd_proc.or(Some(DefWindowProcW)),
+                lpfnWndProc: wnd_proc.or(Some(default_wnd_proc)),
                 hInstance: hinstance,
                 lpszClassName: PCWSTR(wide.as_ptr()),
                 ..Default::default()

@@ -15,8 +15,9 @@ mod imp {
         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
         D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND,
         D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-        ID2D1PathGeometry1, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+        ID2D1Brush, ID2D1Factory, ID2D1PathGeometry1, ID2D1SolidColorBrush, ID2D1StrokeStyle,
     };
+    use windows_core::Interface;
     use windows::Win32::Graphics::DirectWrite::{
         DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
@@ -27,8 +28,8 @@ mod imp {
     macro_rules! v2 {
         ($x:expr, $y:expr) => {{
             let mut p = D2D1_ELLIPSE::default().point;
-            p.X = $x;
-            p.Y = $y;
+            p.x = $x;
+            p.y = $y;
             p
         }};
     }
@@ -57,6 +58,9 @@ mod imp {
         brushes: Option<BrushCache>,
         cached_theme: Option<ThemeTokens>,
         font_size: f32,
+        cached_logo: Option<(f32, f32, ID2D1PathGeometry1, ID2D1PathGeometry1)>,
+        cached_speaker: Option<(f32, f32, ID2D1PathGeometry1)>,
+        scratch_utf16: Vec<u16>,
     }
 
     impl MenuBarRenderer {
@@ -85,7 +89,8 @@ mod imp {
                 miterLimit: 2.0,
                 ..Default::default()
             };
-            let round_stroke = unsafe { gfx.d2d_factory.CreateStrokeStyle(&stroke_props, None)? };
+            let base_factory: ID2D1Factory = gfx.d2d_factory.cast()?;
+            let round_stroke = unsafe { base_factory.CreateStrokeStyle(&stroke_props, None)? };
 
             let mut renderer = Self {
                 text_regular,
@@ -95,6 +100,9 @@ mod imp {
                 brushes: None,
                 cached_theme: None,
                 font_size: size,
+                cached_logo: None,
+                cached_speaker: None,
+                scratch_utf16: Vec::with_capacity(128),
             };
             renderer.ensure_brushes(gfx, theme)?;
             Ok(renderer)
@@ -145,7 +153,7 @@ mod imp {
         }
 
         /// Measure crisp DirectWrite advance width in DIPs for accurate pill sizing.
-        pub fn measure_text_width(&self, gfx: &GraphicsContext, text: &str, bold: bool) -> f32 {
+        pub fn measure_text_width(&mut self, gfx: &GraphicsContext, text: &str, bold: bool) -> f32 {
             if text.is_empty() {
                 return 0.0;
             }
@@ -154,9 +162,13 @@ mod imp {
             } else {
                 &self.text_regular
             };
-            let utf16: Vec<u16> = text.encode_utf16().collect();
+            self.scratch_utf16.clear();
+            self.scratch_utf16.extend(text.encode_utf16());
             unsafe {
-                if let Ok(layout) = gfx.dwrite_factory.CreateTextLayout(&utf16, fmt, 2000.0, 64.0) {
+                if let Ok(layout) =
+                    gfx.dwrite_factory
+                        .CreateTextLayout(&self.scratch_utf16, fmt, 2000.0, 64.0)
+                {
                     let mut metrics = DWRITE_TEXT_METRICS::default();
                     if layout.GetMetrics(&mut metrics).is_ok() {
                         return metrics.widthIncludingTrailingWhitespace;
@@ -181,6 +193,47 @@ mod imp {
             audio: AudioSnapshot,
         ) -> Result<(), WinError> {
             self.ensure_brushes(gfx, theme)?;
+            // Pre-cache logo & speaker geometries outside BeginDraw if positions changed.
+            for item in &layout.items {
+                match item.id {
+                    MenuItemId::Logo => {
+                        let cx = item.rect.x + item.rect.width * 0.5;
+                        let cy = item.rect.y + item.rect.height * 0.5;
+                        let need = self
+                            .cached_logo
+                            .as_ref()
+                            .map(|(px, py, _, _)| (*px - cx).abs() > 0.01 || (*py - cy).abs() > 0.01)
+                            .unwrap_or(true);
+                        if need {
+                            if let (Ok(outer), Ok(inner)) = (
+                                create_diamond_geom(gfx, cx, cy, 6.2),
+                                create_diamond_geom(gfx, cx, cy - 0.6, 2.3),
+                            ) {
+                                self.cached_logo = Some((cx, cy, outer, inner));
+                            }
+                        }
+                    }
+                    MenuItemId::Volume => {
+                        let cy = item.rect.y + item.rect.height * 0.5;
+                        let ix = if item.label.is_empty() {
+                            item.rect.x + item.rect.width * 0.5 - 6.0
+                        } else {
+                            item.rect.x + 6.0
+                        };
+                        let need = self
+                            .cached_speaker
+                            .as_ref()
+                            .map(|(px, py, _)| (*px - ix).abs() > 0.01 || (*py - cy).abs() > 0.01)
+                            .unwrap_or(true);
+                        if need {
+                            if let Ok(geom) = create_speaker_geom(gfx, ix, cy) {
+                                self.cached_speaker = Some((ix, cy, geom));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let Some(brushes) = self.brushes.as_ref() else {
                 return Ok(());
             };
@@ -251,7 +304,14 @@ mod imp {
                             } else {
                                 &brushes.icon
                             };
-                            draw_macora_logo(gfx, item.rect, icon_brush, &brushes.accent, is_hover);
+                            draw_macora_logo(
+                                gfx,
+                                item.rect,
+                                self.cached_logo.as_ref().map(|(_, _, o, i)| (o, i)),
+                                icon_brush,
+                                &brushes.accent,
+                                is_hover,
+                            );
                         }
                         MenuItemId::ActiveApp
                         | MenuItemId::File
@@ -291,6 +351,7 @@ mod imp {
                                 gfx,
                                 item.rect,
                                 &item.label,
+                                self.cached_speaker.as_ref().map(|(_, _, g)| g),
                                 audio,
                                 &self.text_small,
                                 &brushes.icon,
@@ -351,38 +412,48 @@ mod imp {
     unsafe fn draw_macora_logo(
         gfx: &GraphicsContext,
         rect: RectDip,
+        cached: Option<(&ID2D1PathGeometry1, &ID2D1PathGeometry1)>,
         brush: &ID2D1SolidColorBrush,
         accent: &ID2D1SolidColorBrush,
         hovered: bool,
     ) {
         let cx = rect.x + rect.width * 0.5;
         let cy = rect.y + rect.height * 0.5;
-        let r = 6.2f32;
-
-        if let Ok(geom) = create_diamond_geom(gfx, cx, cy, r) {
+        if let Some((outer, inner)) = cached {
             unsafe {
-                gfx.d2d_context.FillGeometry(&geom, brush, None::<&ID2D1SolidColorBrush>);
-            }
-        }
-        // Subtle inner cutout diamond for a refined jewel / macOS-grade geometric glyph.
-        if let Ok(inner) = create_diamond_geom(gfx, cx, cy - 0.6, 2.3) {
-            unsafe {
-                let dot = D2D1_ELLIPSE {
-                    point: v2!(cx, cy - 0.4),
-                    radiusX: 1.5,
-                    radiusY: 1.5,
-                };
+                gfx.d2d_context.FillGeometry(outer, brush, None::<&ID2D1Brush>);
                 if hovered {
+                    let dot = D2D1_ELLIPSE {
+                        point: v2!(cx, cy - 0.4),
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    };
                     gfx.d2d_context.FillEllipse(&dot, accent);
                 } else {
-                    gfx.d2d_context.DrawGeometry(
-                        &inner,
-                        accent,
-                        0.9,
-                        None::<&ID2D1StrokeStyle>,
-                    );
+                    gfx.d2d_context
+                        .DrawGeometry(inner, accent, 0.9, None::<&ID2D1StrokeStyle>);
                 }
             }
+        }
+    }
+
+    fn create_speaker_geom(
+        gfx: &GraphicsContext,
+        ix: f32,
+        cy: f32,
+    ) -> Result<ID2D1PathGeometry1, WinError> {
+        unsafe {
+            let geom = gfx.d2d_factory.CreatePathGeometry()?;
+            let sink = geom.Open()?;
+            sink.BeginFigure(v2!(ix, cy - 2.3), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(v2!(ix + 2.8, cy - 2.3));
+            sink.AddLine(v2!(ix + 6.0, cy - 5.0));
+            sink.AddLine(v2!(ix + 6.0, cy + 5.0));
+            sink.AddLine(v2!(ix + 2.8, cy + 2.3));
+            sink.AddLine(v2!(ix, cy + 2.3));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            Ok(geom)
         }
     }
 
@@ -500,6 +571,7 @@ mod imp {
         gfx: &GraphicsContext,
         rect: RectDip,
         label: &str,
+        cached_speaker: Option<&ID2D1PathGeometry1>,
         audio: AudioSnapshot,
         text_fmt: &IDWriteTextFormat,
         icon_brush: &ID2D1SolidColorBrush,
@@ -514,20 +586,10 @@ mod imp {
             rect.x + 6.0
         };
 
-        // Speaker cone trapezoid.
+        // Speaker cone trapezoid (cached geometry).
         unsafe {
-            if let Ok(geom) = gfx.d2d_factory.CreatePathGeometry() {
-                if let Ok(sink) = geom.Open() {
-                    sink.BeginFigure(v2!(ix, cy - 2.3), D2D1_FIGURE_BEGIN_FILLED);
-                    sink.AddLine(v2!(ix + 2.8, cy - 2.3));
-                    sink.AddLine(v2!(ix + 6.0, cy - 5.0));
-                    sink.AddLine(v2!(ix + 6.0, cy + 5.0));
-                    sink.AddLine(v2!(ix + 2.8, cy + 2.3));
-                    sink.AddLine(v2!(ix, cy + 2.3));
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    let _ = sink.Close();
-                    dc.FillGeometry(&geom, icon_brush, None::<&ID2D1SolidColorBrush>);
-                }
+            if let Some(geom) = cached_speaker {
+                dc.FillGeometry(geom, icon_brush, None::<&ID2D1Brush>);
             }
 
             if !audio.available || audio.muted || audio.volume_scalar <= 0.005 {

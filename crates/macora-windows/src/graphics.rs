@@ -22,8 +22,8 @@ mod imp {
         D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
-        ID3D11DeviceContext,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_SDK_VERSION,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
     };
     use windows::Win32::Graphics::DirectComposition::{
         DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -39,7 +39,8 @@ mod imp {
     use windows::Win32::Graphics::Dxgi::{
         DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH,
         DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIOutput, IDXGISurface, IDXGISwapChain1,
+        IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIOutput, IDXGISurface,
+        IDXGISwapChain1,
     };
     use windows::Win32::Foundation::HMODULE;
     use windows_core::{HRESULT, Interface, PCWSTR};
@@ -82,7 +83,8 @@ mod imp {
                     D3D_FEATURE_LEVEL_10_1,
                     D3D_FEATURE_LEVEL_10_0,
                 ];
-                let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+                // Single-threaded flag skips D3D11 internal mutex overhead on our STA UI thread.
+                let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED;
 
                 let mut device_opt: Option<ID3D11Device> = None;
                 let mut ctx_opt: Option<ID3D11DeviceContext> = None;
@@ -119,6 +121,10 @@ mod imp {
                     .ok_or_else(|| WinError::api("D3D11CreateDevice", "missing context"))?;
 
                 let dxgi_device: IDXGIDevice = d3d_device.cast()?;
+                // Cap queued frames at 1 so rapid mouse hover never lags behind stale buffers.
+                if let Ok(dxgi_device1) = dxgi_device.cast::<IDXGIDevice1>() {
+                    let _ = dxgi_device1.SetMaximumFrameLatency(1);
+                }
                 let dxgi_adapter = dxgi_device.GetAdapter()?;
                 let dxgi_factory: IDXGIFactory2 = dxgi_adapter.GetParent()?;
 
@@ -297,12 +303,14 @@ mod imp {
             Ok(())
         }
 
-        /// End the Direct2D draw frame, present the swapchain, and commit DComp.
+        /// End the Direct2D draw frame, present non-blockingly for DComp, and commit.
+        /// Frame cadence is driven by dirty gating / our high-res waitable timer, while
+        /// `SetMaximumFrameLatency(1)` prevents runaway buffering without stalling input.
         pub fn end_draw_and_present(&self, gfx: &GraphicsContext) -> Result<(), WinError> {
             unsafe {
                 gfx.d2d_context.EndDraw(None, None)?;
                 gfx.d2d_context.SetTarget(None::<&ID2D1Image>);
-                self.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
+                self.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
                 gfx.dcomp_device.Commit()?;
             }
             Ok(())

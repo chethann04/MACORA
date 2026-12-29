@@ -83,20 +83,70 @@ impl Spring1D {
         }
     }
 
-    /// Snappy default tuned for Dock icon magnification (~180 ms settle).
+    /// Snappy, near-critically damped default tuned for macOS-like Dock icon magnification
+    /// (zero wobble on rapid icon scrubbing, identical feel across 30/60/120/144 Hz).
     pub fn dock_scale(initial: f32) -> Self {
-        Self::new(initial, 320.0, 28.0)
+        Self::new(initial, 440.0, 39.0)
     }
 
-    /// Advance spring by `dt_secs` (clamped to <= 0.05 s for stability after stalls).
+    /// Smooth, near-critically damped spring tuned for Dock auto-hide sliding.
+    pub fn dock_hide(initial: f32) -> Self {
+        Self::new(initial, 280.0, 31.0)
+    }
+
+    /// Advance spring by `dt_secs` (clamped to <= 0.05 s for stability after stalls)
+    /// using the exact analytical solution of the damped harmonic oscillator.
     ///
+    /// Unconditionally stable and framerate-independent at any refresh rate (30–240+ Hz).
     /// Returns `true` if the spring is still moving, `false` once settled at `target`.
     pub fn step(&mut self, dt_secs: f32, epsilon: f32) -> bool {
         let dt = dt_secs.clamp(0.0, 0.05);
-        let displacement = self.value - self.target;
-        let force = -self.stiffness * displacement - self.damping * self.velocity;
-        self.velocity += force * dt;
-        self.value += self.velocity * dt;
+        if dt <= 0.0 {
+            if self.is_settled(epsilon) {
+                self.snap_to_target();
+                return false;
+            }
+            return true;
+        }
+
+        let x0 = self.value - self.target;
+        let v0 = self.velocity;
+        let omega = self.stiffness.sqrt();
+        let zeta = (self.damping / (2.0 * omega)).max(0.0);
+
+        let (x_next, v_next) = if zeta < 1.0 - 1e-4 {
+            // Underdamped: smooth exponential decay with natural oscillation.
+            let omega_d = omega * (1.0 - zeta * zeta).sqrt();
+            let decay = (-zeta * omega * dt).exp();
+            let cos_t = (omega_d * dt).cos();
+            let sin_t = (omega_d * dt).sin();
+            let c2 = (v0 + zeta * omega * x0) / omega_d;
+            let x = decay * (x0 * cos_t + c2 * sin_t);
+            let v = decay
+                * ((-zeta * omega * x0 + omega_d * c2) * cos_t
+                    + (-zeta * omega * c2 - omega_d * x0) * sin_t);
+            (x, v)
+        } else if zeta <= 1.0 + 1e-4 {
+            // Critically damped: fastest possible convergence without overshoot.
+            let decay = (-omega * dt).exp();
+            let c2 = v0 + omega * x0;
+            let x = decay * (x0 + c2 * dt);
+            let v = decay * (c2 - omega * (x0 + c2 * dt));
+            (x, v)
+        } else {
+            // Overdamped: monotonic exponential settle.
+            let root = (zeta * zeta - 1.0).sqrt();
+            let r1 = -omega * (zeta - root);
+            let r2 = -omega * (zeta + root);
+            let c2 = (v0 - r1 * x0) / (r2 - r1);
+            let c1 = x0 - c2;
+            let e1 = (r1 * dt).exp();
+            let e2 = (r2 * dt).exp();
+            (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
+        };
+
+        self.value = self.target + x_next;
+        self.velocity = v_next;
 
         if self.is_settled(epsilon) {
             self.snap_to_target();
@@ -197,6 +247,15 @@ impl EffectiveMotionPolicy {
             (1000 / self.max_fps).max(4)
         }
     }
+
+    /// High-resolution frame period in microseconds for `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`.
+    pub fn frame_interval_us(&self) -> u64 {
+        if self.max_fps == 0 {
+            0
+        } else {
+            (1_000_000u64 / self.max_fps as u64).max(4_000)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -242,6 +301,56 @@ mod tests {
         assert!(!still_moving, "spring should settle within 2 seconds");
         assert!((spring.value - 1.6).abs() < 1e-5);
         assert_eq!(spring.velocity, 0.0);
+    }
+
+    #[test]
+    fn analytical_spring_matches_across_framerates() {
+        let mut s60 = Spring1D::dock_scale(1.0);
+        let mut s120 = Spring1D::dock_scale(1.0);
+        let mut s30 = Spring1D::dock_scale(1.0);
+        s60.target = 1.55;
+        s120.target = 1.55;
+        s30.target = 1.55;
+
+        for _ in 0..10 {
+            s30.step(1.0 / 30.0, 1e-6);
+        }
+        for _ in 0..20 {
+            s60.step(1.0 / 60.0, 1e-6);
+        }
+        for _ in 0..40 {
+            s120.step(1.0 / 120.0, 1e-6);
+        }
+
+        assert!(
+            (s60.value - s120.value).abs() < 1e-4,
+            "60 Hz ({}) and 120 Hz ({}) must match",
+            s60.value,
+            s120.value
+        );
+        assert!(
+            (s30.value - s120.value).abs() < 1e-4,
+            "30 Hz ({}) and 120 Hz ({}) must match",
+            s30.value,
+            s120.value
+        );
+    }
+
+    #[test]
+    fn critically_and_overdamped_springs_converge_without_overshoot() {
+        let mut critical = Spring1D::new(0.0, 400.0, 40.0); // zeta = 1.0
+        critical.target = 1.0;
+        let mut over = Spring1D::new(0.0, 400.0, 56.0); // zeta = 1.4
+        over.target = 1.0;
+
+        for _ in 0..120 {
+            critical.step(1.0 / 60.0, 0.001);
+            over.step(1.0 / 60.0, 0.001);
+            assert!(critical.value <= 1.0001);
+            assert!(over.value <= 1.0001);
+        }
+        assert!((critical.value - 1.0).abs() < 1e-4);
+        assert!((over.value - 1.0).abs() < 1e-4);
     }
 
     #[test]

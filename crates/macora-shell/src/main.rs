@@ -14,7 +14,7 @@ use macora_core::{
     AudioSnapshot, DisplayMetrics, EffectiveMotionPolicy, MacoraModule, ModuleId, ModuleRegistry,
     ModuleState, PowerSnapshot, SystemMotionState, ThemeTokens, WindowEntry, init_logging,
 };
-use macora_dock::{DOCK_WINDOW_CLASS, DockAction, FloatingDock};
+use macora_dock::{DockAction, FloatingDock};
 use macora_menubar::{MENUBAR_WINDOW_CLASS, MenuBarAction, TopMenuBar};
 use macora_windows::{audio, dpi, dwm, graphics, hooks, hotkey, power, shell_apps, tray, window};
 use std::cell::RefCell;
@@ -91,17 +91,42 @@ fn main() {
 #[cfg(windows)]
 mod win_shell {
     use super::*;
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, CreateWaitableTimerExW,
+        INFINITE, SetWaitableTimer, TIMER_ALL_ACCESS,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA,
-        GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, KillTimer, MSG, PBT_APMPOWERSTATUSCHANGE,
-        PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage, SetTimer, SetWindowLongPtrW,
-        TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCCREATE,
-        WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+        GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, KillTimer, MSG, MWMO_INPUTAVAILABLE,
+        MsgWaitForMultipleObjectsEx, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC,
+        PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, SetTimer,
+        SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+        WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP,
+        WM_SETTINGCHANGE, WM_TIMER,
     };
+    use std::time::{Duration, Instant};
     use windows_core::PCWSTR;
+
+    struct TimerHandleGuard(HANDLE);
+    impl Drop for TimerHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                unsafe {
+                    let _ = CancelWaitableTimer(self.0);
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn arm_waitable_timer(timer: HANDLE, delay_us: u64) -> bool {
+        // Negative relative due time in 100-ns units; lperiod = 0 (one-shot, no runaway spam).
+        let due_100ns = -((delay_us.max(1_000) as i64).saturating_mul(10));
+        unsafe { SetWaitableTimer(timer, &due_100ns, 0, None, None, false).is_ok() }
+    }
 
     struct ShellState {
         opts: CliOptions,
@@ -390,21 +415,143 @@ mod win_shell {
             }
         }
 
-        // 9. Win32 STA message loop.
+        // 9. Win32 STA message loop with high-resolution waitable timer frame pacing
+        //    (active ONLY while the Dock is animating -> 0.0% idle CPU & zero global timer penalty).
+        let frame_timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .ok()
+            .map(TimerHandleGuard)
+        };
+        if frame_timer.is_some() {
+            state.borrow_mut().dock.use_external_frame_clock = true;
+            tracing::debug!("high-resolution waitable timer enabled for smooth animation pacing");
+        } else {
+            tracing::warn!("high-res waitable timer unavailable; falling back to SetTimer");
+        }
+
         let mut msg = MSG::default();
-        loop {
-            let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-            if ret.0 <= 0 {
-                if ret.0 == -1 {
-                    tracing::error!("GetMessageW returned -1; exiting message loop");
+        let mut timer_armed = false;
+        let mut next_deadline: Option<Instant> = None;
+        let mut quit = false;
+
+        'main_loop: while !quit {
+            let wants_frame = {
+                let st = state.borrow();
+                !st.shutting_down && st.dock_user_visible && st.dock.needs_animation_frame()
+            };
+
+            if let Some(ref timer) = frame_timer {
+                if wants_frame && !timer_armed {
+                    let interval_us = {
+                        let st = state.borrow();
+                        st.motion.frame_interval_us().max(4_000)
+                    };
+                    let now = Instant::now();
+                    let target = next_deadline
+                        .filter(|&d| d > now)
+                        .unwrap_or_else(|| now + Duration::from_micros(1_000));
+                    let wait_us = target.duration_since(now).as_micros().max(1_000) as u64;
+                    if arm_waitable_timer(timer.0, wait_us.min(interval_us)) {
+                        timer_armed = true;
+                        next_deadline = Some(target);
+                    }
+                } else if !wants_frame && timer_armed {
+                    unsafe {
+                        let _ = CancelWaitableTimer(timer.0);
+                    }
+                    timer_armed = false;
+                    next_deadline = None;
                 }
-                break;
             }
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+
+            let timer_fired = if let (Some(timer), true) = (&frame_timer, timer_armed) {
+                let wait_res = unsafe {
+                    MsgWaitForMultipleObjectsEx(
+                        Some(&[timer.0]),
+                        INFINITE,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    )
+                };
+                if wait_res == WAIT_OBJECT_0 {
+                    timer_armed = false;
+                    true
+                } else if wait_res == windows::Win32::Foundation::WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+                    false
+                } else {
+                    false
+                }
+            } else {
+                // Completely idle: sleep deep in kernel via GetMessageW (0% CPU).
+                let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+                if ret.0 <= 0 {
+                    if ret.0 == -1 {
+                        tracing::error!("GetMessageW returned -1; exiting message loop");
+                    }
+                    break 'main_loop;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                false
+            };
+
+            // Coalesce all queued input/paint/timer messages before advancing animation.
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+                if msg.message == WM_QUIT {
+                    quit = true;
+                    break 'main_loop;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+
+            if timer_fired {
+                let (still_moving, interval_us) = {
+                    let mut st = state.borrow_mut();
+                    let interval = st.motion.frame_interval_us().max(4_000);
+                    if st.shutting_down || !st.dock_user_visible {
+                        (false, interval)
+                    } else {
+                        let st_ref = &mut *st;
+                        let moving = if let Some(ref gfx) = st_ref.gfx {
+                            st_ref.dock.step_animation_frame(gfx)
+                        } else {
+                            false
+                        };
+                        check_device_lost(&mut st);
+                        (moving, interval)
+                    }
+                };
+                if still_moving {
+                    if let Some(ref timer) = frame_timer {
+                        let now = Instant::now();
+                        let step = Duration::from_micros(interval_us);
+                        let deadline = match next_deadline {
+                            Some(prev) if prev + step > now => prev + step,
+                            _ => now + step,
+                        };
+                        let wait_us = deadline.duration_since(now).as_micros().max(1_000) as u64;
+                        if arm_waitable_timer(timer.0, wait_us) {
+                            timer_armed = true;
+                            next_deadline = Some(deadline);
+                        }
+                    }
+                } else {
+                    next_deadline = None;
+                }
             }
         }
+
+        drop(frame_timer);
 
         // 10. Guaranteed teardown order (even if exited directly via WM_QUIT).
         teardown(&state);
@@ -592,7 +739,7 @@ mod win_shell {
                 }
             }
             if st.dock.hwnd().is_some() && st.dock_user_visible && !st.fullscreen {
-                if let Err(err) = st.dock.render(gfx) {
+                if let Err(err) = st.dock.render_if_dirty(gfx) {
                     tracing::warn!(error = %err, "dock render failed");
                     had_error = true;
                 }
@@ -760,6 +907,7 @@ mod win_shell {
         let state_ptr = state as *const RefCell<ShellState> as *const c_void;
         let mut st = state.borrow_mut();
 
+        let fullscreen = st.fullscreen;
         if st.menubar_user_visible {
             if st.menubar.hwnd().is_none() {
                 init_menubar_window(&mut st, state_ptr);
@@ -767,7 +915,7 @@ mod win_shell {
             let mut cfg = st.config.clone();
             cfg.menu_bar.enabled = true;
             st.menubar.on_config_updated(&cfg);
-            st.menubar.set_fullscreen_hidden(st.fullscreen);
+            st.menubar.set_fullscreen_hidden(fullscreen);
         } else {
             let mut cfg = st.config.clone();
             cfg.menu_bar.enabled = false;
@@ -779,7 +927,7 @@ mod win_shell {
             if st.dock.hwnd().is_none() {
                 init_dock_window(&mut st, state_ptr);
             }
-            st.dock.set_fullscreen_hidden(st.fullscreen);
+            st.dock.set_fullscreen_hidden(fullscreen);
         } else {
             st.dock.set_fullscreen_hidden(true);
         }

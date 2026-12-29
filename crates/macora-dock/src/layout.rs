@@ -85,7 +85,7 @@ impl RectF {
 }
 
 /// Physical pixel bounds for the Dock overlay HWND.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowPlacement {
     pub x_px: i32,
     pub y_px: i32,

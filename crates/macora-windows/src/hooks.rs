@@ -47,33 +47,23 @@ mod imp {
         {
             let _ = HOOK_CALLBACK.set(Box::new(callback));
             let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-            let mut hooks = Vec::with_capacity(2);
+            let mut hooks = Vec::with_capacity(5);
+            // Subscribe to exact single events instead of the broad SHOW..=NAMECHANGE range so
+            // high-frequency EVENT_OBJECT_LOCATIONCHANGE (0x800B) never wakes our process.
+            let events = [
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_HIDE,
+                EVENT_OBJECT_DESTROY,
+                EVENT_OBJECT_NAMECHANGE,
+            ];
 
             unsafe {
-                let fg = SetWinEventHook(
-                    EVENT_SYSTEM_FOREGROUND,
-                    EVENT_SYSTEM_FOREGROUND,
-                    None,
-                    Some(win_event_proc),
-                    0,
-                    0,
-                    flags,
-                );
-                if !fg.0.is_null() {
-                    hooks.push(fg);
-                }
-
-                let lifecycle = SetWinEventHook(
-                    EVENT_OBJECT_SHOW,
-                    EVENT_OBJECT_NAMECHANGE,
-                    None,
-                    Some(win_event_proc),
-                    0,
-                    0,
-                    flags,
-                );
-                if !lifecycle.0.is_null() {
-                    hooks.push(lifecycle);
+                for ev in events {
+                    let h = SetWinEventHook(ev, ev, None, Some(win_event_proc), 0, 0, flags);
+                    if !h.0.is_null() {
+                        hooks.push(h);
+                    }
                 }
             }
 

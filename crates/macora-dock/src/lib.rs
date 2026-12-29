@@ -60,6 +60,11 @@ pub struct FloatingDock {
     timer_active: bool,
     last_tick: Option<Instant>,
     last_region: Option<DockRegionSpec>,
+    dirty: bool,
+    scales_buf: Vec<f32>,
+    /// When true, `macora-shell` drives animation frames via a high-resolution waitable timer
+    /// instead of coarse `SetTimer` (avoids 15.625 ms rounding jitter).
+    pub use_external_frame_clock: bool,
     pending_actions: Vec<DockAction>,
     /// When true (default), clicking icons immediately launches/activates targets in addition
     /// to recording the `DockAction` in `take_actions()`.
@@ -91,7 +96,7 @@ impl FloatingDock {
             windows: Vec::new(),
             items: Vec::new(),
             springs: HashMap::new(),
-            hide_spring: Spring1D::new(hide_init, 240.0, 26.0),
+            hide_spring: Spring1D::dock_hide(hide_init),
             layout: DockLayout::default(),
             placement: None,
             cursor_local_dip: None,
@@ -102,6 +107,9 @@ impl FloatingDock {
             timer_active: false,
             last_tick: None,
             last_region: None,
+            dirty: true,
+            scales_buf: Vec::with_capacity(24),
+            use_external_frame_clock: false,
             pending_actions: Vec::new(),
             auto_execute_actions: true,
             in_menu: false,
@@ -118,26 +126,38 @@ impl FloatingDock {
     }
 
     pub fn update_theme(&mut self, theme: ThemeTokens) {
-        self.theme = theme;
-        self.recompute_layout();
+        if self.theme != theme {
+            self.theme = theme;
+            self.dirty = true;
+            self.recompute_layout();
+        }
     }
 
     pub fn update_motion(&mut self, motion: EffectiveMotionPolicy) {
-        self.motion = motion;
-        self.update_spring_targets();
-        self.recompute_layout();
+        if self.motion != motion {
+            self.motion = motion;
+            self.dirty = true;
+            self.update_spring_targets();
+            self.recompute_layout();
+        }
     }
 
     pub fn update_display(&mut self, display: DisplayMetrics) {
-        self.display = display;
-        self.rebuild_items_and_layout();
-        #[cfg(windows)]
-        self.sync_window_placement_and_surface(None);
+        if self.display != display {
+            self.display = display;
+            self.dirty = true;
+            self.rebuild_items_and_layout();
+            #[cfg(windows)]
+            self.sync_window_placement_and_surface(None);
+        }
     }
 
     pub fn update_windows(&mut self, windows: Vec<WindowEntry>) {
-        self.windows = windows;
-        self.rebuild_items_and_layout();
+        if self.windows != windows {
+            self.windows = windows;
+            self.dirty = true;
+            self.rebuild_items_and_layout();
+        }
     }
 
     pub fn update_config(&mut self, config: &MacoraConfig) {
@@ -153,6 +173,7 @@ impl FloatingDock {
                 self.hide_spring.snap_to_target();
             }
         }
+        self.dirty = true;
         self.rebuild_items_and_layout();
     }
 
@@ -202,6 +223,16 @@ impl FloatingDock {
 
     pub fn layout(&self) -> &DockLayout {
         &self.layout
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn needs_animation_frame(&self) -> bool {
+        !self.fullscreen_hidden
+            && self.motion.allows_continuous_animation()
+            && (self.is_animating() || (self.dirty && self.pointer_inside_dock))
     }
 
     pub fn is_animating(&self) -> bool {
@@ -277,22 +308,27 @@ impl FloatingDock {
         self.dock_config.auto_hide && self.hide_spring.value > 0.72
     }
 
-    fn current_scales(&self) -> Vec<f32> {
-        self.items
-            .iter()
-            .map(|i| self.springs.get(&i.id).map(|s| s.value).unwrap_or(1.0))
-            .collect()
+    fn fill_current_scales(&mut self) {
+        self.scales_buf.clear();
+        if self.scales_buf.capacity() < self.items.len() {
+            self.scales_buf
+                .reserve(self.items.len() - self.scales_buf.capacity());
+        }
+        for item in &self.items {
+            let s = self.springs.get(&item.id).map(|sp| sp.value).unwrap_or(1.0);
+            self.scales_buf.push(s);
+        }
     }
 
     fn recompute_layout(&mut self) {
         let placement = self
             .placement
             .unwrap_or_else(|| compute_window_placement(&self.dock_config, &self.display, &self.motion, &self.items));
-        let scales = self.current_scales();
+        self.fill_current_scales();
         self.layout = compute_layout(
             &self.dock_config,
             &self.items,
-            &scales,
+            &self.scales_buf,
             placement.width_dip,
             placement.height_dip,
             self.theme.spacing.dock_corner_radius,
@@ -581,6 +617,115 @@ mod win_impl {
             }
         }
 
+        /// Render only when state, layout, hover, or animation actually changed.
+        pub fn render_if_dirty(&mut self, gfx: &GraphicsContext) -> Result<bool, String> {
+            if !self.dirty || self.fullscreen_hidden {
+                return Ok(false);
+            }
+            self.render(gfx)?;
+            Ok(true)
+        }
+
+        /// Advance spring physics using an external high-resolution frame clock (called by
+        /// `macora-shell`). Returns `true` if another frame is still needed.
+        pub fn step_animation_frame(&mut self, gfx: &GraphicsContext) -> bool {
+            let now = Instant::now();
+            let dt = self
+                .last_tick
+                .map(|prev| now.duration_since(prev).as_secs_f32())
+                .unwrap_or_else(|| self.motion.frame_interval_us() as f32 / 1_000_000.0)
+                .clamp(0.001, 0.05);
+            self.last_tick = Some(now);
+
+            let still_moving = self.step_animations(dt);
+            self.dirty = true;
+            let _ = self.render(gfx);
+            if !still_moving {
+                self.last_tick = None;
+                // Snap HRGN back tight once hover animation settles!
+                self.apply_optimal_region(None);
+            }
+            still_moving
+        }
+
+        fn apply_optimal_region(&mut self, tooltip_rect: Option<RectF>) {
+            let Some(raw) = self.hwnd else {
+                return;
+            };
+            // While actively hovering or animating, use one stable expanded envelope covering
+            // full wave + tooltip headroom so SetWindowRgn does NOT thrash DWM at 60 FPS!
+            let spec = if (self.pointer_inside_dock || self.is_animating())
+                && !self.is_effectively_auto_hidden()
+            {
+                let max_scale = self
+                    .motion
+                    .effective_max_magnification(self.dock_config.max_magnification);
+                let extra = ((max_scale - 1.0) * self.dock_config.icon_size).max(0.0);
+                let hover_pad = if self.dock_config.show_tooltips {
+                    extra + 42.0
+                } else {
+                    extra + 14.0
+                };
+                let pill = self.layout.pill_rect;
+                let expanded = match self.dock_config.position {
+                    DockPosition::Bottom => RectF::new(
+                        0.0,
+                        (pill.y - hover_pad).max(0.0),
+                        self.layout.window_width_dip,
+                        self.layout.window_height_dip - (pill.y - hover_pad).max(0.0),
+                    ),
+                    DockPosition::Left => RectF::new(
+                        0.0,
+                        0.0,
+                        (pill.right() + hover_pad).min(self.layout.window_width_dip),
+                        self.layout.window_height_dip,
+                    ),
+                    DockPosition::Right => {
+                        let left = (pill.x - hover_pad).max(0.0);
+                        RectF::new(
+                            left,
+                            0.0,
+                            self.layout.window_width_dip - left,
+                            self.layout.window_height_dip,
+                        )
+                    }
+                };
+                DockRegionSpec {
+                    rects: vec![layout::RegionRectPx {
+                        left: macora_windows::dpi::dip_to_px(expanded.x, self.display.dpi).max(0),
+                        top: macora_windows::dpi::dip_to_px(expanded.y, self.display.dpi).max(0),
+                        right: macora_windows::dpi::dip_to_px(expanded.right(), self.display.dpi)
+                            .min(macora_windows::dpi::dip_to_px(
+                                self.layout.window_width_dip,
+                                self.display.dpi,
+                            )),
+                        bottom: macora_windows::dpi::dip_to_px(expanded.bottom(), self.display.dpi)
+                            .min(macora_windows::dpi::dip_to_px(
+                                self.layout.window_height_dip,
+                                self.display.dpi,
+                            )),
+                        radius_px: macora_windows::dpi::dip_to_px(
+                            self.layout.corner_radius,
+                            self.display.dpi,
+                        )
+                        .max(0),
+                    }],
+                }
+            } else {
+                compute_region_spec(
+                    &self.layout,
+                    tooltip_rect,
+                    self.display.dpi,
+                    self.is_effectively_auto_hidden(),
+                )
+            };
+
+            if self.last_region.as_ref() != Some(&spec) {
+                self.apply_window_region(HWND(raw as *mut c_void), &spec);
+                self.last_region = Some(spec);
+            }
+        }
+
         /// Render the current Dock state and update the OS click-through `HRGN` if changed.
         /// Automatically resizes the overlay HWND and swapchain when item count or display changed.
         pub fn render(&mut self, gfx: &GraphicsContext) -> Result<(), String> {
@@ -625,6 +770,7 @@ mod win_impl {
                 )
             };
 
+            let animating = self.is_animating();
             self.renderer.render_frame(
                 gfx,
                 surface,
@@ -634,18 +780,11 @@ mod win_impl {
                 &self.items,
                 self.hovered_index,
                 tooltip_rect,
+                animating,
             )?;
+            self.dirty = false;
 
-            let spec = compute_region_spec(
-                &self.layout,
-                tooltip_rect,
-                self.display.dpi,
-                self.is_effectively_auto_hidden(),
-            );
-            if self.last_region.as_ref() != Some(&spec) {
-                self.apply_window_region(HWND(raw as *mut c_void), &spec);
-                self.last_region = Some(spec);
-            }
+            self.apply_optimal_region(tooltip_rect);
             Ok(())
         }
 
@@ -654,7 +793,7 @@ mod win_impl {
                 return;
             };
             unsafe {
-                let mut combined = CreateRoundRectRgn(
+                let combined = CreateRoundRectRgn(
                     first.left,
                     first.top,
                     first.right,
@@ -687,7 +826,10 @@ mod win_impl {
         }
 
         fn ensure_anim_timer(&mut self) {
-            if self.timer_active || !self.motion.allows_continuous_animation() {
+            if self.use_external_frame_clock
+                || self.timer_active
+                || !self.motion.allows_continuous_animation()
+            {
                 return;
             }
             if let Some(raw) = self.hwnd {
@@ -703,7 +845,7 @@ mod win_impl {
             }
         }
 
-        fn kill_anim_timer(&mut self) {
+        pub(crate) fn kill_anim_timer(&mut self) {
             if !self.timer_active {
                 return;
             }
@@ -838,14 +980,18 @@ mod win_impl {
                         self.hide_spring.target = if inside { 0.0 } else { 1.0 };
                     }
                     self.update_spring_targets();
+                    self.dirty = true;
 
-                    if !self.motion.allows_continuous_animation() || (!was_inside && !inside) {
+                    if !self.motion.allows_continuous_animation() {
+                        // Reduced motion: snap immediately with zero timer frames.
                         self.recompute_layout();
                         let _ = self.render(gfx);
-                    } else {
+                    } else if was_inside || inside {
+                        // Update hovered item / tooltip state without blocking WM_MOUSEMOVE on GPU Present.
                         self.recompute_layout();
-                        self.ensure_anim_timer();
-                        let _ = self.render(gfx);
+                        if !self.use_external_frame_clock {
+                            self.ensure_anim_timer();
+                        }
                     }
                     Some(0)
                 }
@@ -861,10 +1007,16 @@ mod win_impl {
                         self.hide_spring.target = 1.0;
                     }
                     self.update_spring_targets();
-                    self.recompute_layout();
-                    if self.is_animating() && self.motion.allows_continuous_animation() {
-                        self.ensure_anim_timer();
+                    self.dirty = true;
+                    if !self.motion.allows_continuous_animation() {
+                        self.recompute_layout();
+                        let _ = self.render(gfx);
+                    } else if self.is_animating() {
+                        if !self.use_external_frame_clock {
+                            self.ensure_anim_timer();
+                        }
                     } else {
+                        self.recompute_layout();
                         let _ = self.render(gfx);
                     }
                     Some(0)

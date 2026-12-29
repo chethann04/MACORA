@@ -9,7 +9,6 @@ description = "Module A shared core: Liquid Glass theme tokens, animation/easing
 [dependencies]
 macora-config.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
