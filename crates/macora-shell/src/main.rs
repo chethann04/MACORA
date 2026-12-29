@@ -10,13 +10,21 @@ use macora_config::{
     MacoraConfig, PinnedApp, ReducedMotionPolicy, ThemeMode, default_config_dir,
     default_config_path,
 };
+use macora_control_center::{ControlCenter, ControlCenterAction, VolumePopover};
+use macora_settings::{SettingsAction, SettingsWindow};
+use macora_siri::{SiriAction, SiriOverlay};
+use macora_spotlight::{SpotlightAction, SpotlightOverlay};
 use macora_core::{
-    AudioSnapshot, DisplayMetrics, EffectiveMotionPolicy, MacoraModule, ModuleId, ModuleRegistry,
-    ModuleState, PowerSnapshot, SystemMotionState, ThemeTokens, WindowEntry, init_logging,
+    AudioSnapshot, BluetoothSnapshot, BrightnessSnapshot, DisplayMetrics, EffectiveMotionPolicy,
+    MacoraModule, ModuleId, ModuleRegistry, ModuleState, NetworkSnapshot, PowerSnapshot,
+    SystemMotionState, ThemeTokens, WindowEntry, init_logging,
 };
 use macora_dock::{DockAction, FloatingDock};
-use macora_menubar::{MENUBAR_WINDOW_CLASS, MenuBarAction, TopMenuBar};
-use macora_windows::{audio, dpi, dwm, graphics, hooks, hotkey, power, shell_apps, tray, window};
+use macora_menubar::{MENUBAR_WINDOW_CLASS, MenuBarAction, MenuItemId, TopMenuBar};
+use macora_windows::{
+    audio, bluetooth, brightness, dpi, dwm, graphics, hooks, hotkey, network, power, shell_apps,
+    tray, window,
+};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -30,6 +38,9 @@ const CONTROLLER_WINDOW_CLASS: &str = "MACORA.ShellController";
 const TRAY_ICON_ID: u32 = 1;
 const HOTKEY_ID_EMERGENCY_EXIT: i32 = 1;
 const HOTKEY_ID_TOGGLE_DOCK: i32 = 2;
+const HOTKEY_ID_SPOTLIGHT: i32 = 3;
+const HOTKEY_ID_SIRI: i32 = 4;
+const HOTKEY_ID_SETTINGS: i32 = 5;
 
 // Custom controller window messages (`WM_APP` range).
 const WM_MACORA_TRAY: u32 = 0x8000 + 1;
@@ -41,6 +52,7 @@ const WM_MACORA_DEVICE_LOST: u32 = 0x8000 + 4;
 const TIMER_WINEVENT_DEBOUNCE: usize = 1;
 const TIMER_HOUSEKEEPING: usize = 2;
 const TIMER_SMOKE_EXIT: usize = 3;
+const TIMER_SIRI_POLL: usize = 4;
 
 const WINEVENT_DEBOUNCE_MS: u32 = 50;
 const HOUSEKEEPING_INTERVAL_MS: u32 = 15_000;
@@ -134,6 +146,10 @@ mod win_shell {
         config_path: PathBuf,
         display: DisplayMetrics,
         power: PowerSnapshot,
+        network: NetworkSnapshot,
+        bluetooth_state: BluetoothSnapshot,
+        brightness_ctrl: Option<brightness::BrightnessController>,
+        brightness_state: BrightnessSnapshot,
         audio_state: AudioSnapshot,
         audio_ctrl: Option<audio::AudioController>,
         theme: ThemeTokens,
@@ -148,6 +164,12 @@ mod win_shell {
         controller_hwnd: HWND,
         menubar: TopMenuBar,
         dock: FloatingDock,
+        control_center: ControlCenter,
+        volume_popover: VolumePopover,
+        siri: SiriOverlay,
+        spotlight: SpotlightOverlay,
+        settings: SettingsWindow,
+        siri_poll_active: bool,
         tray: Option<tray::TrayIcon>,
         hotkeys: Vec<hotkey::HotkeyGuard>,
         hook_guard: Option<hooks::WinEventHookGuard>,
@@ -213,6 +235,13 @@ mod win_shell {
         let system_transparency = dwm::system_transparency_enabled();
         let system_reduced_motion = dwm::system_prefers_reduced_motion();
         let power_state = power::query_power_status();
+        let net_state = network::query_wifi_status();
+        let bt_state = bluetooth::query_bluetooth_status();
+        let brightness_ctrl = Some(brightness::BrightnessController::new());
+        let brightness_state = brightness_ctrl
+            .as_ref()
+            .map(|c| c.snapshot())
+            .unwrap_or_default();
         let audio_ctrl = match audio::AudioController::open_default() {
             Ok(ctrl) => Some(ctrl),
             Err(err) => {
@@ -252,11 +281,32 @@ mod win_shell {
         menubar.update_foreground(initial_fg.clone());
         menubar.update_power(power_state);
         menubar.update_audio(audio_state);
+        menubar.update_network(net_state.clone());
+        menubar.update_bluetooth(bt_state);
         menubar.set_fullscreen_hidden(initial_fullscreen || !menubar_user_visible);
 
         let mut dock = FloatingDock::new(&config, theme, motion, display);
         dock.update_windows(initial_windows.clone());
         dock.set_fullscreen_hidden(initial_fullscreen || !dock_user_visible);
+
+        let mut control_center = ControlCenter::new(theme, display);
+        control_center.sync_state(
+            theme,
+            display,
+            net_state.clone(),
+            bt_state,
+            power_state,
+            audio_state,
+            brightness_state,
+            motion.reduced_motion,
+        );
+        let mut volume_popover = VolumePopover::new(theme, display);
+        volume_popover.sync_state(theme, display, audio_state);
+
+        let siri = SiriOverlay::new(config.siri.clone(), theme, display);
+        let mut spotlight = SpotlightOverlay::new(config.spotlight.clone(), theme, display);
+        spotlight.set_apps(shell_apps::discover_start_menu_apps());
+        let settings = SettingsWindow::new(config.clone(), theme, display);
 
         let state = Rc::new(RefCell::new(ShellState {
             opts: opts.clone(),
@@ -264,6 +314,10 @@ mod win_shell {
             config_path,
             display,
             power: power_state,
+            network: net_state,
+            bluetooth_state: bt_state,
+            brightness_ctrl,
+            brightness_state,
             audio_state,
             audio_ctrl,
             theme,
@@ -278,6 +332,12 @@ mod win_shell {
             controller_hwnd: HWND::default(),
             menubar,
             dock,
+            control_center,
+            volume_popover,
+            siri,
+            spotlight,
+            settings,
+            siri_poll_active: false,
             tray: None,
             hotkeys: Vec::new(),
             hook_guard: None,
@@ -347,6 +407,35 @@ mod win_shell {
                 init_dock_window(&mut st, state_ptr);
             } else {
                 st.registry.set_state(ModuleId::Dock, ModuleState::Disabled);
+            }
+
+            // Initialize Control Center (Module F) and compact Volume popover (hidden until clicked).
+            {
+                let st_ref = &mut *st;
+                if let Some(ref gfx) = st_ref.gfx {
+                    match st_ref.control_center.init_window(gfx, Some(control_center_wnd_proc), state_ptr) {
+                        Ok(hwnd) => {
+                            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize); }
+                            st_ref.registry.set_state(ModuleId::ControlCenter, ModuleState::Running);
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to init Control Center window");
+                        }
+                    }
+                    if let Ok(hwnd) = st_ref.volume_popover.init_window(gfx, Some(volume_popover_wnd_proc), state_ptr) {
+                        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize); }
+                    }
+                    if let Ok(hwnd) = st_ref.siri.init_window(gfx, Some(siri_wnd_proc), state_ptr) {
+                        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize); }
+                    }
+                    if let Ok(hwnd) = st_ref.spotlight.init_window(gfx, Some(spotlight_wnd_proc), state_ptr) {
+                        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize); }
+                        st_ref.registry.set_state(ModuleId::Spotlight, ModuleState::Running);
+                    }
+                    if let Ok(hwnd) = st_ref.settings.init_window(gfx, Some(settings_wnd_proc), state_ptr) {
+                        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize); }
+                    }
+                }
             }
 
             // Install out-of-context WinEvent hooks (only forward relevant window events).
@@ -429,7 +518,7 @@ mod win_shell {
         };
         if frame_timer.is_some() {
             state.borrow_mut().dock.use_external_frame_clock = true;
-            tracing::debug!("high-resolution waitable timer enabled for smooth animation pacing");
+            tracing::info!("high-resolution waitable timer enabled for animation pacing");
         } else {
             tracing::warn!("high-res waitable timer unavailable; falling back to SetTimer");
         }
@@ -437,9 +526,8 @@ mod win_shell {
         let mut msg = MSG::default();
         let mut timer_armed = false;
         let mut next_deadline: Option<Instant> = None;
-        let mut quit = false;
 
-        'main_loop: while !quit {
+        'main_loop: loop {
             let wants_frame = {
                 let st = state.borrow();
                 !st.shutting_down && st.dock_user_visible && st.dock.needs_animation_frame()
@@ -505,7 +593,6 @@ mod win_shell {
             // Coalesce all queued input/paint/timer messages before advancing animation.
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
                 if msg.message == WM_QUIT {
-                    quit = true;
                     break 'main_loop;
                 }
                 unsafe {
@@ -608,6 +695,21 @@ mod win_shell {
                 HOTKEY_ID_TOGGLE_DOCK,
                 st.config.shortcuts.toggle_dock.clone(),
                 "toggle_dock",
+            ),
+            (
+                HOTKEY_ID_SPOTLIGHT,
+                st.config.shortcuts.spotlight.clone(),
+                "spotlight",
+            ),
+            (
+                HOTKEY_ID_SIRI,
+                st.config.shortcuts.siri.clone(),
+                "siri",
+            ),
+            (
+                HOTKEY_ID_SETTINGS,
+                st.config.shortcuts.settings.clone(),
+                "settings",
             ),
         ];
         for (id, spec, label) in specs {
@@ -772,6 +874,11 @@ mod win_shell {
 
         st.menubar.handle_device_lost();
         st.dock.handle_device_lost();
+        st.control_center.handle_device_lost();
+        st.volume_popover.handle_device_lost();
+        st.siri.handle_device_lost();
+        st.spotlight.handle_device_lost();
+        st.settings.handle_device_lost();
         st.gfx = None;
 
         match graphics::GraphicsContext::new() {
@@ -784,6 +891,11 @@ mod win_shell {
                 if st.dock.hwnd().is_some() {
                     st.dock.handle_device_lost_with_gfx(&new_gfx);
                 }
+                st.control_center.rebuild_graphics(&new_gfx);
+                st.volume_popover.rebuild_graphics(&new_gfx);
+                st.siri.rebuild_graphics(&new_gfx);
+                st.spotlight.rebuild_graphics(&new_gfx);
+                st.settings.rebuild_graphics(&new_gfx);
                 st.gfx = Some(new_gfx);
                 st.registry.set_state(ModuleId::Core, ModuleState::Running);
                 tracing::info!("device-lost recovery succeeded");
@@ -856,6 +968,30 @@ mod win_shell {
             changed = true;
         }
 
+        let net_state = network::query_wifi_status();
+        if net_state != st.network {
+            st.network = net_state.clone();
+            st.menubar.update_network(net_state);
+            changed = true;
+        }
+
+        let bt_state = bluetooth::query_bluetooth_status();
+        if bt_state != st.bluetooth_state {
+            st.bluetooth_state = bt_state;
+            st.menubar.update_bluetooth(bt_state);
+            changed = true;
+        }
+
+        let br_state = st
+            .brightness_ctrl
+            .as_ref()
+            .map(|c| c.snapshot())
+            .unwrap_or_default();
+        if br_state != st.brightness_state {
+            st.brightness_state = br_state;
+            changed = true;
+        }
+
         let audio_state = st
             .audio_ctrl
             .as_ref()
@@ -899,7 +1035,171 @@ mod win_shell {
         }
 
         if changed {
+            sync_popovers(st);
             render_both_if_possible(st);
+        }
+    }
+
+    fn sync_popovers(st: &mut ShellState) {
+        st.control_center.sync_state(
+            st.theme,
+            st.display,
+            st.network.clone(),
+            st.bluetooth_state,
+            st.power,
+            st.audio_state,
+            st.brightness_state,
+            st.motion.reduced_motion,
+        );
+        st.volume_popover
+            .sync_state(st.theme, st.display, st.audio_state);
+        st.siri
+            .sync_config(st.config.siri.clone(), st.theme, st.display);
+        st.spotlight.sync_state(
+            st.config.spotlight.clone(),
+            st.theme,
+            st.display,
+            st.windows.clone(),
+        );
+        let mem = sys::query_memory_stats().to_string();
+        let os = sys::query_os_version_string();
+        st.settings
+            .sync(st.config.clone(), st.theme, st.display, mem, os);
+    }
+
+    fn open_macora_settings(st: &mut ShellState) {
+        sync_popovers(st);
+        let st_ref = &mut *st;
+        if let Some(ref gfx) = st_ref.gfx {
+            st_ref.settings.show(gfx);
+        }
+    }
+
+    fn toggle_spotlight(st: &mut ShellState) {
+        if !st.config.spotlight.enabled {
+            return;
+        }
+        sync_popovers(st);
+        if st.spotlight.is_visible() {
+            st.spotlight.hide();
+        } else {
+            let st_ref = &mut *st;
+            if let Some(ref gfx) = st_ref.gfx {
+                st_ref.spotlight.show(gfx);
+            }
+        }
+    }
+
+    fn open_siri(st: &mut ShellState, prompt: Option<String>) {
+        if !st.config.siri.enabled {
+            return;
+        }
+        sync_popovers(st);
+        let st_ref = &mut *st;
+        if let Some(ref gfx) = st_ref.gfx {
+            st_ref.siri.show(gfx, prompt);
+        }
+        if st.siri.is_thinking() && !st.siri_poll_active {
+            st.siri_poll_active = true;
+            unsafe {
+                let _ = SetTimer(Some(st.controller_hwnd), TIMER_SIRI_POLL, 100, None);
+            }
+        }
+    }
+
+    fn apply_live_config(state: &RefCell<ShellState>, next: MacoraConfig) {
+        {
+            let mut st = state.borrow_mut();
+            st.config = next;
+            save_config_logged(&st.config);
+            let new_theme = ThemeTokens::resolve(
+                &st.config.appearance,
+                dwm::system_prefers_dark(),
+                dwm::system_transparency_enabled(),
+            );
+            let new_motion = EffectiveMotionPolicy::resolve(
+                &st.config.performance,
+                SystemMotionState {
+                    prefers_reduced_motion: dwm::system_prefers_reduced_motion(),
+                    on_battery: !st.power.on_ac,
+                    battery_saver: st.power.battery_saver,
+                },
+                st.display.refresh_hz,
+            );
+            st.theme = new_theme;
+            st.motion = new_motion;
+            st.dock_user_visible = st.config.modules.dock && st.config.dock.enabled;
+            st.menubar_user_visible = st.config.modules.menu_bar && st.config.menu_bar.enabled;
+            let cfg_clone = st.config.clone();
+            st.menubar.update_theme(new_theme);
+            st.menubar.on_config_updated(&cfg_clone);
+            st.dock.update_theme(new_theme);
+            st.dock.update_motion(new_motion);
+            st.dock.update_config(&cfg_clone);
+            sync_popovers(&mut st);
+            let st_ref = &mut *st;
+            if let Some(ref gfx) = st_ref.gfx {
+                let _ = st_ref.control_center.render_if_dirty(gfx);
+                let _ = st_ref.volume_popover.render_if_dirty(gfx);
+                let _ = st_ref.siri.render_if_dirty(gfx);
+                let _ = st_ref.spotlight.render_if_dirty(gfx);
+                let _ = st_ref.settings.render_if_dirty(gfx);
+            }
+        }
+        apply_module_visibility(state);
+    }
+
+    fn apply_volume_scalar(st: &mut ShellState, level: f32) {
+        let clamped = level.clamp(0.0, 1.0);
+        if let Some(ref ctrl) = st.audio_ctrl {
+            if let Err(err) = ctrl.set_volume_scalar(clamped) {
+                tracing::warn!(error = %err, "failed to set volume");
+            }
+            if clamped > 0.0 && ctrl.snapshot().muted {
+                let _ = ctrl.set_mute(false);
+            }
+            let snap = ctrl.snapshot();
+            st.audio_state = snap;
+            st.menubar.update_audio(snap);
+            st.control_center.set_audio(snap);
+            st.volume_popover.set_audio(snap);
+            if let Some(ref gfx) = st.gfx {
+                let _ = st.menubar.render_if_dirty(gfx);
+                let _ = st.control_center.render_if_dirty(gfx);
+                let _ = st.volume_popover.render_if_dirty(gfx);
+            }
+        }
+    }
+
+    fn toggle_mute_all(st: &mut ShellState) {
+        if let Some(ref ctrl) = st.audio_ctrl {
+            if let Err(err) = ctrl.toggle_mute() {
+                tracing::warn!(error = %err, "failed to toggle mute");
+            }
+            let snap = ctrl.snapshot();
+            st.audio_state = snap;
+            st.menubar.update_audio(snap);
+            st.control_center.set_audio(snap);
+            st.volume_popover.set_audio(snap);
+            if let Some(ref gfx) = st.gfx {
+                let _ = st.menubar.render_if_dirty(gfx);
+                let _ = st.control_center.render_if_dirty(gfx);
+                let _ = st.volume_popover.render_if_dirty(gfx);
+            }
+        }
+    }
+
+    fn set_brightness_all(st: &mut ShellState, percent: u8) {
+        if let Some(ref ctrl) = st.brightness_ctrl {
+            if let Err(err) = ctrl.set_brightness(percent) {
+                tracing::warn!(error = %err, "failed to set brightness");
+            } else {
+                st.brightness_state = BrightnessSnapshot {
+                    available: true,
+                    level_percent: percent.min(100),
+                };
+                st.control_center.set_brightness(st.brightness_state);
+            }
         }
     }
 
@@ -980,6 +1280,14 @@ mod win_shell {
         st.theme = new_theme;
         st.menubar.update_theme(new_theme);
         st.dock.update_theme(new_theme);
+        sync_popovers(&mut st);
+        {
+            let st_ref = &mut *st;
+            if let Some(ref gfx) = st_ref.gfx {
+                let _ = st_ref.control_center.render_if_dirty(gfx);
+                let _ = st_ref.volume_popover.render_if_dirty(gfx);
+            }
+        }
         render_both_if_possible(&mut st);
         tracing::info!(theme = ?next_mode, "toggled appearance theme");
     }
@@ -1005,6 +1313,13 @@ mod win_shell {
         );
         st.motion = new_motion;
         st.dock.update_motion(new_motion);
+        sync_popovers(&mut st);
+        {
+            let st_ref = &mut *st;
+            if let Some(ref gfx) = st_ref.gfx {
+                let _ = st_ref.control_center.render_if_dirty(gfx);
+            }
+        }
         render_both_if_possible(&mut st);
         tracing::info!(reduced_motion = new_motion.reduced_motion, "toggled reduced motion");
     }
@@ -1109,10 +1424,18 @@ mod win_shell {
     }
 
     fn drain_and_route_actions(state: &RefCell<ShellState>) {
-        let (menu_actions, dock_actions) = {
+        let (menu_actions, dock_actions, cc_actions, vp_actions, siri_actions, spot_actions, set_actions) = {
             let mut st = state.borrow_mut();
             st.drain_queued = false;
-            (st.menubar.take_actions(), st.dock.take_actions())
+            (
+                st.menubar.take_actions(),
+                st.dock.take_actions(),
+                st.control_center.take_actions(),
+                st.volume_popover.take_actions(),
+                st.siri.take_actions(),
+                st.spotlight.take_actions(),
+                st.settings.take_actions(),
+            )
         };
 
         for action in menu_actions {
@@ -1122,10 +1445,8 @@ mod win_shell {
                 MenuBarAction::ReloadConfig => reload_config(state),
                 MenuBarAction::OpenConfigFolder => open_config_folder(),
                 MenuBarAction::OpenSettings => {
-                    tracing::info!("Settings UI crate not yet implemented; opening Windows Settings");
-                    if let Err(err) = shell_apps::launch_target("ms-settings:", None) {
-                        tracing::warn!(error = %err, "failed to launch ms-settings:");
-                    }
+                    let mut st = state.borrow_mut();
+                    open_macora_settings(&mut st);
                 }
                 MenuBarAction::OpenUrlOrShell(target) => {
                     if let Err(err) = shell_apps::launch_target(&target, None) {
@@ -1134,30 +1455,16 @@ mod win_shell {
                 }
                 MenuBarAction::SetVolume(level) => {
                     let mut st = state.borrow_mut();
-                    if let Some(ref ctrl) = st.audio_ctrl {
-                        if let Err(err) = ctrl.set_volume_scalar(level) {
-                            tracing::warn!(error = %err, "failed to set volume");
-                        }
-                        if level > 0.0 && ctrl.snapshot().muted {
-                            let _ = ctrl.set_mute(false);
-                        }
-                        let snap = ctrl.snapshot();
-                        st.audio_state = snap;
-                        st.menubar.update_audio(snap);
-                        render_both_if_possible(&mut st);
-                    }
+                    apply_volume_scalar(&mut st, level);
+                }
+                MenuBarAction::AdjustVolumeDelta(delta) => {
+                    let mut st = state.borrow_mut();
+                    let next = (st.audio_state.volume_scalar + delta).clamp(0.0, 1.0);
+                    apply_volume_scalar(&mut st, next);
                 }
                 MenuBarAction::ToggleMute => {
                     let mut st = state.borrow_mut();
-                    if let Some(ref ctrl) = st.audio_ctrl {
-                        if let Err(err) = ctrl.toggle_mute() {
-                            tracing::warn!(error = %err, "failed to toggle mute");
-                        }
-                        let snap = ctrl.snapshot();
-                        st.audio_state = snap;
-                        st.menubar.update_audio(snap);
-                        render_both_if_possible(&mut st);
-                    }
+                    toggle_mute_all(&mut st);
                 }
                 MenuBarAction::WindowMinimize(hwnd) => sys::minimize_window(hwnd),
                 MenuBarAction::WindowMaximize(hwnd) => sys::toggle_maximize_window(hwnd),
@@ -1170,9 +1477,56 @@ mod win_shell {
                         tracing::warn!(error = %err, "failed to open Windows Quick Settings");
                     }
                 }
+                MenuBarAction::ToggleControlCenter {
+                    anchor_x_px,
+                    anchor_bottom_px,
+                } => {
+                    let mut st = state.borrow_mut();
+                    st.volume_popover.hide();
+                    if st.control_center.is_visible() {
+                        st.control_center.hide();
+                        st.menubar.set_active_popover(None);
+                    } else {
+                        refresh_environment_snapshots(&mut st, false);
+                        sync_popovers(&mut st);
+                        let st_ref = &mut *st;
+                        if let Some(ref gfx) = st_ref.gfx {
+                            st_ref.control_center.show_at(gfx, anchor_x_px, anchor_bottom_px);
+                            st_ref.menubar.set_active_popover(Some(MenuItemId::ControlCenter));
+                            let _ = st_ref.menubar.render_if_dirty(gfx);
+                        }
+                    }
+                }
+                MenuBarAction::ToggleVolumePopover {
+                    anchor_x_px,
+                    anchor_bottom_px,
+                } => {
+                    let mut st = state.borrow_mut();
+                    st.control_center.hide();
+                    if st.volume_popover.is_visible() {
+                        st.volume_popover.hide();
+                        st.menubar.set_active_popover(None);
+                    } else {
+                        refresh_environment_snapshots(&mut st, false);
+                        sync_popovers(&mut st);
+                        let st_ref = &mut *st;
+                        if let Some(ref gfx) = st_ref.gfx {
+                            st_ref.volume_popover.show_at(gfx, anchor_x_px, anchor_bottom_px);
+                            st_ref.menubar.set_active_popover(Some(MenuItemId::Volume));
+                            let _ = st_ref.menubar.render_if_dirty(gfx);
+                        }
+                    }
+                }
                 MenuBarAction::OpenAbout => open_about_dialog(state),
                 MenuBarAction::ExitRequested => request_exit(state),
             }
+        }
+
+        for action in cc_actions {
+            route_control_center_action(state, action, true);
+        }
+        for action in vp_actions {
+            route_control_center_action(state, action, false);
         }
 
         for action in dock_actions {
@@ -1187,6 +1541,25 @@ mod win_shell {
                 DockAction::OpenTrash => {
                     tracing::debug!("dock opened Recycle Bin");
                 }
+                DockAction::ToggleControlCenter => {
+                    let mut st = state.borrow_mut();
+                    let anchor_x = st.display.origin_x + st.display.work_width_px - 24;
+                    let anchor_y = st.display.work_y + st.display.work_height_px - 420;
+                    st.volume_popover.hide();
+                    if st.control_center.is_visible() {
+                        st.control_center.hide();
+                    } else {
+                        refresh_environment_snapshots(&mut st, false);
+                        sync_popovers(&mut st);
+                        let st_ref = &mut *st;
+                        if let Some(ref gfx) = st_ref.gfx {
+                            st_ref.control_center.show_at(gfx, anchor_x, anchor_y);
+                        }
+                    }
+                }
+                DockAction::OpenNotifications => {
+                    tracing::debug!("dock opened Windows Notification Center");
+                }
                 DockAction::OpenFileLocation(path) => {
                     tracing::debug!(path = %path, "dock opened file location");
                 }
@@ -1194,17 +1567,121 @@ mod win_shell {
                     apply_dock_pin_change(state, app, pin);
                 }
                 DockAction::OpenSettings => {
-                    let cfg_path = state.borrow().config_path.clone();
-                    tracing::info!(
-                        path = %cfg_path.display(),
-                        "Settings UI crate not yet implemented; opening config.toml"
-                    );
-                    if let Err(err) = shell_apps::open_path_in_default_app(&cfg_path) {
-                        tracing::warn!(error = %err, "failed to open config.toml; falling back to ms-settings:");
-                        let _ = shell_apps::launch_target("ms-settings:", None);
-                    }
+                    let mut st = state.borrow_mut();
+                    open_macora_settings(&mut st);
                 }
                 DockAction::ExitRequested => request_exit(state),
+            }
+        }
+
+        for action in siri_actions {
+            match action {
+                SiriAction::OpenSettings => {
+                    let mut st = state.borrow_mut();
+                    open_macora_settings(&mut st);
+                }
+                SiriAction::Dismiss => {
+                    state.borrow_mut().siri.hide();
+                }
+            }
+        }
+
+        for action in spot_actions {
+            match action {
+                SpotlightAction::Launch { target } => {
+                    let _ = shell_apps::launch_target(&target, None);
+                }
+                SpotlightAction::FocusWindow(hwnd) => {
+                    let _ = window::activate_or_restore_window(hwnd);
+                }
+                SpotlightAction::OpenMacoraSettings => {
+                    let mut st = state.borrow_mut();
+                    open_macora_settings(&mut st);
+                }
+                SpotlightAction::AskSiri(prompt) => {
+                    let mut st = state.borrow_mut();
+                    open_siri(&mut st, Some(prompt));
+                }
+                SpotlightAction::CopyText(txt) => {
+                    tracing::info!(result = %txt, "spotlight calculation result");
+                }
+                SpotlightAction::Dismiss => {
+                    state.borrow_mut().spotlight.hide();
+                }
+            }
+        }
+
+        for action in set_actions {
+            match action {
+                SettingsAction::ConfigChanged(next) => apply_live_config(state, *next),
+                SettingsAction::RestoreDefaults => apply_live_config(state, MacoraConfig::default()),
+                SettingsAction::OpenConfigFolder => open_config_folder(),
+                SettingsAction::OpenLogsFolder => {
+                    if let Some(dir) = macora_config::default_log_dir() {
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = shell_apps::open_path_in_default_app(&dir);
+                    }
+                }
+                SettingsAction::OpenSiri => {
+                    let mut st = state.borrow_mut();
+                    open_siri(&mut st, None);
+                }
+                SettingsAction::OpenSpotlight => {
+                    let mut st = state.borrow_mut();
+                    toggle_spotlight(&mut st);
+                }
+                SettingsAction::ExitMacora => request_exit(state),
+                SettingsAction::StatusMessage(msg) => {
+                    tracing::info!(message = %msg, "settings status");
+                }
+            }
+        }
+    }
+
+    fn route_control_center_action(
+        state: &RefCell<ShellState>,
+        action: ControlCenterAction,
+        from_cc: bool,
+    ) {
+        match action {
+            ControlCenterAction::ToggleTheme => toggle_theme(state),
+            ControlCenterAction::ToggleReducedMotion => toggle_reduced_motion(state),
+            ControlCenterAction::SetVolume(level) => {
+                let mut st = state.borrow_mut();
+                apply_volume_scalar(&mut st, level);
+            }
+            ControlCenterAction::ToggleMute => {
+                let mut st = state.borrow_mut();
+                toggle_mute_all(&mut st);
+            }
+            ControlCenterAction::SetBrightness(pct) => {
+                let mut st = state.borrow_mut();
+                set_brightness_all(&mut st, pct);
+            }
+            ControlCenterAction::OpenUrlOrShell(target) => {
+                if let Err(err) = shell_apps::launch_target(&target, None) {
+                    tracing::warn!(target = %target, error = %err, "failed to launch target");
+                }
+            }
+            ControlCenterAction::LockScreen => {
+                if let Err(err) = shell_apps::lock_workstation() {
+                    tracing::warn!(error = %err, "failed to lock workstation");
+                }
+            }
+            ControlCenterAction::Dismiss => {
+                let mut st = state.borrow_mut();
+                if from_cc {
+                    st.control_center.hide();
+                } else {
+                    st.volume_popover.hide();
+                }
+                if !st.control_center.is_visible() && !st.volume_popover.is_visible() {
+                    st.menubar.set_active_popover(None);
+                    let st_ref = &mut *st;
+                    if let Some(ref gfx) = st_ref.gfx {
+                        let _ = st_ref.menubar.render_if_dirty(gfx);
+                    }
+                }
             }
         }
     }
@@ -1375,8 +1852,41 @@ mod win_shell {
             window::destroy_window_safe(ctrl);
         }
 
-        // 7. Release shared GPU context and Core Audio endpoint before ComGuard drops.
+        if let Some(hwnd) = st.control_center.hwnd() {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+        }
+        st.control_center.destroy_window();
+        st.registry
+            .set_state(ModuleId::ControlCenter, ModuleState::Stopped);
+
+        if let Some(hwnd) = st.volume_popover.hwnd() {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+        }
+        st.volume_popover.destroy_window();
+
+        if let Some(hwnd) = st.siri.hwnd() {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); }
+        }
+        st.siri.destroy_window();
+
+        if let Some(hwnd) = st.spotlight.hwnd() {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); }
+        }
+        st.spotlight.destroy_window();
+        st.registry.set_state(ModuleId::Spotlight, ModuleState::Stopped);
+
+        if let Some(hwnd) = st.settings.hwnd() {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); }
+        }
+        st.settings.destroy_window();
+
+        // 7. Release shared GPU context, WMI brightness, and Core Audio before ComGuard drops.
         st.gfx.take();
+        st.brightness_ctrl.take();
         st.audio_ctrl.take();
         st.registry.set_state(ModuleId::Core, ModuleState::Stopped);
     }
@@ -1478,6 +1988,23 @@ mod win_shell {
                         tracing::info!("smoke-test / timed-exit timer fired; initiating clean shutdown");
                         request_exit(state);
                     }
+                    TIMER_SIRI_POLL => {
+                        if let Ok(mut st) = state.try_borrow_mut() {
+                            let updated = st.siri.poll_response();
+                            if updated {
+                                let st_ref = &mut *st;
+                                if let Some(ref gfx) = st_ref.gfx {
+                                    let _ = st_ref.siri.render_if_dirty(gfx);
+                                }
+                            }
+                            if !st.siri.is_thinking() {
+                                st.siri_poll_active = false;
+                                unsafe {
+                                    let _ = KillTimer(Some(hwnd), TIMER_SIRI_POLL);
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -1489,6 +2016,25 @@ mod win_shell {
                         request_exit(state);
                     }
                     HOTKEY_ID_TOGGLE_DOCK => toggle_dock_visibility(state),
+                    HOTKEY_ID_SPOTLIGHT => {
+                        if let Ok(mut st) = state.try_borrow_mut() {
+                            toggle_spotlight(&mut st);
+                        }
+                    }
+                    HOTKEY_ID_SIRI => {
+                        if let Ok(mut st) = state.try_borrow_mut() {
+                            if st.siri.is_visible() {
+                                st.siri.hide();
+                            } else {
+                                open_siri(&mut st, None);
+                            }
+                        }
+                    }
+                    HOTKEY_ID_SETTINGS => {
+                        if let Ok(mut st) = state.try_borrow_mut() {
+                            open_macora_settings(&mut st);
+                        }
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -1566,7 +2112,7 @@ mod win_shell {
                         None
                     }
                 };
-                if msg == WM_LBUTTONDOWN {
+                if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONUP | windows::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL) {
                     schedule_drain_actions(&mut st);
                 }
                 if matches!(msg, WM_LBUTTONDOWN | WM_TIMER) {
@@ -1624,6 +2170,201 @@ mod win_shell {
             None
         };
 
+        match handled {
+            Some(lr) => LRESULT(lr),
+            None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    unsafe extern "system" fn control_center_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_NCCREATE {
+            unsafe { store_create_params(hwnd, lparam) };
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        let Some(state) = (unsafe { state_from_hwnd(hwnd) }) else {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        };
+        let handled = if let Ok(mut st) = state.try_borrow_mut() {
+            if st.shutting_down {
+                None
+            } else {
+                let res = {
+                    let st_ref = &mut *st;
+                    if let Some(ref gfx) = st_ref.gfx {
+                        st_ref
+                            .control_center
+                            .handle_message(gfx, msg, wparam.0, lparam.0)
+                    } else {
+                        None
+                    }
+                };
+                schedule_drain_actions(&mut st);
+                res
+            }
+        } else {
+            None
+        };
+        match handled {
+            Some(lr) => LRESULT(lr),
+            None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    unsafe extern "system" fn volume_popover_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_NCCREATE {
+            unsafe { store_create_params(hwnd, lparam) };
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        let Some(state) = (unsafe { state_from_hwnd(hwnd) }) else {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        };
+        let handled = if let Ok(mut st) = state.try_borrow_mut() {
+            if st.shutting_down {
+                None
+            } else {
+                let res = {
+                    let st_ref = &mut *st;
+                    if let Some(ref gfx) = st_ref.gfx {
+                        st_ref
+                            .volume_popover
+                            .handle_message(gfx, msg, wparam.0, lparam.0)
+                    } else {
+                        None
+                    }
+                };
+                schedule_drain_actions(&mut st);
+                res
+            }
+        } else {
+            None
+        };
+        match handled {
+            Some(lr) => LRESULT(lr),
+            None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    unsafe extern "system" fn siri_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_NCCREATE {
+            unsafe { store_create_params(hwnd, lparam) };
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        let Some(state) = (unsafe { state_from_hwnd(hwnd) }) else {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        };
+        let handled = if let Ok(mut st) = state.try_borrow_mut() {
+            if st.shutting_down {
+                None
+            } else {
+                let res = {
+                    let st_ref = &mut *st;
+                    if let Some(ref gfx) = st_ref.gfx {
+                        st_ref.siri.handle_message(gfx, msg, wparam.0, lparam.0)
+                    } else {
+                        None
+                    }
+                };
+                if st.siri.is_thinking() && !st.siri_poll_active {
+                    st.siri_poll_active = true;
+                    unsafe {
+                        let _ = SetTimer(Some(st.controller_hwnd), TIMER_SIRI_POLL, 100, None);
+                    }
+                }
+                schedule_drain_actions(&mut st);
+                res
+            }
+        } else {
+            None
+        };
+        match handled {
+            Some(lr) => LRESULT(lr),
+            None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    unsafe extern "system" fn spotlight_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_NCCREATE {
+            unsafe { store_create_params(hwnd, lparam) };
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        let Some(state) = (unsafe { state_from_hwnd(hwnd) }) else {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        };
+        let handled = if let Ok(mut st) = state.try_borrow_mut() {
+            if st.shutting_down {
+                None
+            } else {
+                let res = {
+                    let st_ref = &mut *st;
+                    if let Some(ref gfx) = st_ref.gfx {
+                        st_ref.spotlight.handle_message(gfx, msg, wparam.0, lparam.0)
+                    } else {
+                        None
+                    }
+                };
+                schedule_drain_actions(&mut st);
+                res
+            }
+        } else {
+            None
+        };
+        match handled {
+            Some(lr) => LRESULT(lr),
+            None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    unsafe extern "system" fn settings_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_NCCREATE {
+            unsafe { store_create_params(hwnd, lparam) };
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        let Some(state) = (unsafe { state_from_hwnd(hwnd) }) else {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        };
+        let handled = if let Ok(mut st) = state.try_borrow_mut() {
+            if st.shutting_down {
+                None
+            } else {
+                let res = {
+                    let st_ref = &mut *st;
+                    if let Some(ref gfx) = st_ref.gfx {
+                        st_ref.settings.handle_message(gfx, msg, wparam.0, lparam.0)
+                    } else {
+                        None
+                    }
+                };
+                schedule_drain_actions(&mut st);
+                res
+            }
+        } else {
+            None
+        };
         match handled {
             Some(lr) => LRESULT(lr),
             None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

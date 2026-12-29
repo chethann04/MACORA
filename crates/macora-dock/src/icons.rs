@@ -4,7 +4,7 @@
 #[cfg(windows)]
 mod imp {
     use macora_windows::graphics::GraphicsContext;
-    use macora_windows::shell_apps::extract_shell_icon_handle;
+    use macora_windows::shell_apps::extract_high_res_icon_handle;
     use std::collections::{HashMap, VecDeque};
     use std::ffi::c_void;
     use windows::Win32::Graphics::Direct2D::Common::{D2D1_PIXEL_FORMAT, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D_SIZE_U};
@@ -81,7 +81,7 @@ mod imp {
 
             let resolved = resolve_icon_source(key);
             let bitmap = resolved
-                .and_then(|src| extract_shell_icon_handle(&src, true))
+                .and_then(|src| extract_high_res_icon_handle(&src, 128))
                 .and_then(|raw_hicon| {
                     let guard = IconGuard(HICON(raw_hicon as *mut c_void));
                     hicon_to_d2d_bitmap(gfx, guard.0)

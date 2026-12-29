@@ -68,6 +68,8 @@ pub struct MacoraConfig {
     pub appearance: AppearanceConfig,
     pub dock: DockConfig,
     pub menu_bar: MenuBarConfig,
+    pub siri: SiriConfig,
+    pub spotlight: SpotlightConfig,
     pub shortcuts: ShortcutsConfig,
     pub performance: PerformanceConfig,
     pub modules: ModulesConfig,
@@ -80,9 +82,157 @@ impl Default for MacoraConfig {
             appearance: AppearanceConfig::default(),
             dock: DockConfig::default(),
             menu_bar: MenuBarConfig::default(),
+            siri: SiriConfig::default(),
+            spotlight: SpotlightConfig::default(),
             shortcuts: ShortcutsConfig::default(),
             performance: PerformanceConfig::default(),
             modules: ModulesConfig::default(),
+        }
+    }
+}
+
+/// Liquid Glass visual preset inspired by modern macOS eras (original MACORA tokens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassPreset {
+    #[default]
+    GoldenGate,
+    Tahoe,
+    Sequoia,
+    Clear,
+    Solid,
+}
+
+impl GlassPreset {
+    pub const ALL: [GlassPreset; 5] = [
+        GlassPreset::GoldenGate,
+        GlassPreset::Tahoe,
+        GlassPreset::Sequoia,
+        GlassPreset::Clear,
+        GlassPreset::Solid,
+    ];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            GlassPreset::GoldenGate => "Golden Gate",
+            GlassPreset::Tahoe => "Tahoe",
+            GlassPreset::Sequoia => "Sequoia",
+            GlassPreset::Clear => "Clear Glass",
+            GlassPreset::Solid => "Solid",
+        }
+    }
+
+    pub const fn default_opacity(self) -> f32 {
+        match self {
+            GlassPreset::GoldenGate => 0.72,
+            GlassPreset::Tahoe => 0.58,
+            GlassPreset::Sequoia => 0.80,
+            GlassPreset::Clear => 0.42,
+            GlassPreset::Solid => 0.96,
+        }
+    }
+
+    pub const fn default_corner_radius(self) -> f32 {
+        match self {
+            GlassPreset::GoldenGate => 20.0,
+            GlassPreset::Tahoe => 22.0,
+            GlassPreset::Sequoia => 16.0,
+            GlassPreset::Clear => 22.0,
+            GlassPreset::Solid => 14.0,
+        }
+    }
+}
+
+/// AI provider for MACORA Siri assistant (API keys are stored separately via Windows DPAPI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SiriProvider {
+    #[default]
+    Gemini,
+    OpenAi,
+    Anthropic,
+    Groq,
+    Ollama,
+    LmStudio,
+}
+
+impl SiriProvider {
+    pub const ALL: [SiriProvider; 6] = [
+        SiriProvider::Gemini,
+        SiriProvider::OpenAi,
+        SiriProvider::Anthropic,
+        SiriProvider::Groq,
+        SiriProvider::Ollama,
+        SiriProvider::LmStudio,
+    ];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            SiriProvider::Gemini => "Google Gemini",
+            SiriProvider::OpenAi => "OpenAI",
+            SiriProvider::Anthropic => "Anthropic Claude",
+            SiriProvider::Groq => "Groq",
+            SiriProvider::Ollama => "Ollama (Local)",
+            SiriProvider::LmStudio => "LM Studio (Local)",
+        }
+    }
+
+    pub const fn requires_api_key(self) -> bool {
+        !matches!(self, SiriProvider::Ollama | SiriProvider::LmStudio)
+    }
+
+    pub const fn default_model(self) -> &'static str {
+        match self {
+            SiriProvider::Gemini => "gemini-2.5-flash",
+            SiriProvider::OpenAi => "gpt-4o-mini",
+            SiriProvider::Anthropic => "claude-3-5-sonnet-latest",
+            SiriProvider::Groq => "llama-3.3-70b-versatile",
+            SiriProvider::Ollama => "llama3.2",
+            SiriProvider::LmStudio => "local-model",
+        }
+    }
+}
+
+/// Module Siri / AI Assistant configuration (keys are encrypted with DPAPI, never stored here).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SiriConfig {
+    pub enabled: bool,
+    pub provider: SiriProvider,
+    pub model: String,
+    pub system_prompt: String,
+    pub local_endpoint: String,
+}
+
+impl Default for SiriConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            provider: SiriProvider::Gemini,
+            model: SiriProvider::Gemini.default_model().to_string(),
+            system_prompt: "You are a concise, helpful desktop AI assistant inside MACORA on Windows 11.".to_string(),
+            local_endpoint: "http://localhost:11434".to_string(),
+        }
+    }
+}
+
+/// Module J — Spotlight Search configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpotlightConfig {
+    pub enabled: bool,
+    pub show_calculator: bool,
+    pub show_settings: bool,
+    pub show_ask_siri: bool,
+}
+
+impl Default for SpotlightConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            show_calculator: true,
+            show_settings: true,
+            show_ask_siri: true,
         }
     }
 }
@@ -104,7 +254,11 @@ pub struct AppearanceConfig {
     pub theme: ThemeMode,
     pub accent_color: String,
     pub transparency_effects: bool,
+    pub glass_preset: GlassPreset,
     pub glass_tint_opacity: f32,
+    pub glass_specular_rim: bool,
+    pub glass_border_strength: f32,
+    pub glass_system_backdrop: bool,
     pub corner_radius: f32,
 }
 
@@ -114,8 +268,12 @@ impl Default for AppearanceConfig {
             theme: ThemeMode::Auto,
             accent_color: "#0A84FF".to_string(),
             transparency_effects: true,
+            glass_preset: GlassPreset::GoldenGate,
             glass_tint_opacity: 0.72,
-            corner_radius: 18.0,
+            glass_specular_rim: true,
+            glass_border_strength: 1.0,
+            glass_system_backdrop: false,
+            corner_radius: 20.0,
         }
     }
 }
@@ -155,6 +313,8 @@ pub struct DockConfig {
     pub auto_hide: bool,
     pub show_running_indicators: bool,
     pub show_tooltips: bool,
+    pub show_control_center: bool,
+    pub show_notifications: bool,
     pub bottom_margin: f32,
     pub padding: f32,
     pub item_spacing: f32,
@@ -173,6 +333,8 @@ impl Default for DockConfig {
             auto_hide: false,
             show_running_indicators: true,
             show_tooltips: true,
+            show_control_center: true,
+            show_notifications: true,
             bottom_margin: 8.0,
             padding: 8.0,
             item_spacing: 6.0,
@@ -250,6 +412,8 @@ impl Default for MenuBarConfig {
 pub struct ShortcutsConfig {
     pub emergency_exit: String,
     pub spotlight: String,
+    pub siri: String,
+    pub settings: String,
     pub mission_control: String,
     pub launchpad: String,
     pub control_center: String,
@@ -260,7 +424,9 @@ impl Default for ShortcutsConfig {
     fn default() -> Self {
         Self {
             emergency_exit: "Ctrl+Alt+Shift+Q".to_string(),
-            spotlight: "Alt+Space".to_string(),
+            spotlight: "Ctrl+Space".to_string(),
+            siri: "Ctrl+Alt+A".to_string(),
+            settings: "Ctrl+Alt+S".to_string(),
             mission_control: "Ctrl+Alt+Up".to_string(),
             launchpad: "Ctrl+Alt+L".to_string(),
             control_center: "Ctrl+Alt+C".to_string(),
@@ -368,6 +534,7 @@ impl MacoraConfig {
         self.schema_version = SCHEMA_VERSION;
 
         self.appearance.glass_tint_opacity = clamp_f32(self.appearance.glass_tint_opacity, 0.1, 1.0);
+        self.appearance.glass_border_strength = clamp_f32(self.appearance.glass_border_strength, 0.0, 2.0);
         self.appearance.corner_radius = clamp_f32(self.appearance.corner_radius, 0.0, 36.0);
 
         self.dock.icon_size = clamp_f32(self.dock.icon_size, 24.0, 96.0);

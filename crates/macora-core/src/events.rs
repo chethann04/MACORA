@@ -100,6 +100,30 @@ impl Default for AudioSnapshot {
     }
 }
 
+/// Snapshot of live Wi-Fi connection status via Windows Native Wi-Fi API (`wlanapi`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NetworkSnapshot {
+    pub adapter_present: bool,
+    pub connected: bool,
+    pub ssid: Option<String>,
+    pub signal_percent: Option<u8>,
+}
+
+/// Snapshot of live Bluetooth radio and connected device count via `bluetoothapis`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BluetoothSnapshot {
+    pub radio_present: bool,
+    pub enabled: bool,
+    pub connected_devices: u32,
+}
+
+/// Snapshot of built-in display brightness via WMI (`root\WMI`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BrightnessSnapshot {
+    pub available: bool,
+    pub level_percent: u8,
+}
+
 /// Monitor geometry and DPI metrics in physical pixels + scale factor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DisplayMetrics {
@@ -153,6 +177,9 @@ pub enum ShellEvent {
     WindowsUpdated(Vec<WindowEntry>),
     PowerChanged(PowerSnapshot),
     AudioChanged(AudioSnapshot),
+    NetworkChanged(NetworkSnapshot),
+    BluetoothChanged(BluetoothSnapshot),
+    BrightnessChanged(BrightnessSnapshot),
     DisplayChanged(DisplayMetrics),
     DpiChanged { hwnd: isize, dpi: u32, scale_factor: f32 },
     ThemeChanged { system_dark: bool, system_transparency: bool },

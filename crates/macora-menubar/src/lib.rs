@@ -19,8 +19,8 @@ pub use layout::{
 
 use macora_config::{MacoraConfig, MenuBarConfig};
 use macora_core::{
-    AudioSnapshot, DisplayMetrics, MacoraModule, ModuleId, ModuleState, PowerSnapshot, ShellEvent,
-    ThemeTokens, WindowEntry,
+    AudioSnapshot, BluetoothSnapshot, DisplayMetrics, MacoraModule, ModuleId, ModuleState,
+    NetworkSnapshot, PowerSnapshot, ShellEvent, ThemeTokens, WindowEntry,
 };
 use macora_windows::dpi::{dip_to_px, px_to_dip};
 
@@ -45,6 +45,8 @@ pub struct TopMenuBar {
     foreground: Option<WindowEntry>,
     power: PowerSnapshot,
     audio: AudioSnapshot,
+    network: NetworkSnapshot,
+    bluetooth: BluetoothSnapshot,
     clock: ClockSnapshot,
     last_clock_text: String,
     layout: MenuBarLayout,
@@ -81,6 +83,8 @@ impl TopMenuBar {
             foreground: None,
             power: PowerSnapshot::default(),
             audio: AudioSnapshot::default(),
+            network: NetworkSnapshot::default(),
+            bluetooth: BluetoothSnapshot::default(),
             clock,
             last_clock_text,
             layout: MenuBarLayout::default(),
@@ -270,6 +274,27 @@ impl TopMenuBar {
         }
     }
 
+    pub fn update_network(&mut self, network: NetworkSnapshot) {
+        if self.network != network {
+            self.network = network;
+            self.dirty = true;
+        }
+    }
+
+    pub fn update_bluetooth(&mut self, bluetooth: BluetoothSnapshot) {
+        if self.bluetooth != bluetooth {
+            self.bluetooth = bluetooth;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_active_popover(&mut self, item: Option<MenuItemId>) {
+        if self.active_item != item {
+            self.active_item = item;
+            self.dirty = true;
+        }
+    }
+
     /// Event-aligned clock timer callback. Returns `true` if the bar needs redrawing.
     pub fn on_timer(&mut self, timer_id: usize) -> bool {
         if timer_id != CLOCK_TIMER_ID {
@@ -329,7 +354,9 @@ impl TopMenuBar {
         lparam: windows::Win32::Foundation::LPARAM,
     ) -> Option<windows::Win32::Foundation::LRESULT> {
         use windows::Win32::Foundation::LRESULT;
-        use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_TIMER};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER,
+        };
 
         match msg {
             WM_MOUSEMOVE => {
@@ -354,12 +381,62 @@ impl TopMenuBar {
                 }
                 Some(LRESULT(0))
             }
+            WM_MOUSEWHEEL => {
+                // Smooth scroll-wheel volume adjustment directly over the Volume icon!
+                if self.hovered_item == Some(MenuItemId::Volume) {
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                    let step = if delta > 0 { 0.04 } else if delta < 0 { -0.04 } else { 0.0 };
+                    if step != 0.0 {
+                        self.pending_actions.push(MenuBarAction::AdjustVolumeDelta(step));
+                    }
+                    return Some(LRESULT(0));
+                }
+                None
+            }
             WM_LBUTTONDOWN => {
                 let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let x_dip = px_to_dip(x_px, self.display.dpi);
                 let y_dip = px_to_dip(y_px, self.display.dpi);
                 if let Some(hit) = self.layout.hit_test(x_dip, y_dip) {
+                    match hit {
+                        MenuItemId::ControlCenter => {
+                            if let Some(item) = self.layout.find_item(hit) {
+                                let anchor_x_px = self.display.origin_x
+                                    + dip_to_px(item.rect.right(), self.display.dpi);
+                                let anchor_bottom_px = self.display.origin_y
+                                    + dip_to_px(self.config.height, self.display.dpi);
+                                self.pending_actions.push(MenuBarAction::ToggleControlCenter {
+                                    anchor_x_px,
+                                    anchor_bottom_px,
+                                });
+                            }
+                        }
+                        MenuItemId::Volume => {
+                            if let Some(item) = self.layout.find_item(hit) {
+                                let anchor_x_px = self.display.origin_x
+                                    + dip_to_px(item.rect.right(), self.display.dpi);
+                                let anchor_bottom_px = self.display.origin_y
+                                    + dip_to_px(self.config.height, self.display.dpi);
+                                self.pending_actions.push(MenuBarAction::ToggleVolumePopover {
+                                    anchor_x_px,
+                                    anchor_bottom_px,
+                                });
+                            }
+                        }
+                        _ => self.handle_item_click(gfx, hit),
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_RBUTTONUP => {
+                let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let x_dip = px_to_dip(x_px, self.display.dpi);
+                let y_dip = px_to_dip(y_px, self.display.dpi);
+                if let Some(hit @ (MenuItemId::Volume | MenuItemId::ControlCenter)) =
+                    self.layout.hit_test(x_dip, y_dip)
+                {
                     self.handle_item_click(gfx, hit);
                 }
                 Some(LRESULT(0))
@@ -433,6 +510,8 @@ impl TopMenuBar {
             self.active_item,
             self.power,
             self.audio,
+            &self.network,
+            self.bluetooth,
         )?;
         self.dirty = false;
         Ok(true)
@@ -545,6 +624,8 @@ impl TopMenuBar {
             foreground: self.foreground.as_ref(),
             power: self.power,
             audio: self.audio,
+            network: &self.network,
+            bluetooth: self.bluetooth,
             clock: &self.clock,
             is_dark: self.theme.palette.is_dark,
         };
@@ -758,6 +839,8 @@ impl MacoraModule for TopMenuBar {
             ShellEvent::ForegroundChanged(win) => self.update_foreground(win.clone()),
             ShellEvent::PowerChanged(power) => self.update_power(*power),
             ShellEvent::AudioChanged(audio) => self.update_audio(*audio),
+            ShellEvent::NetworkChanged(net) => self.update_network(net.clone()),
+            ShellEvent::BluetoothChanged(bt) => self.update_bluetooth(*bt),
             ShellEvent::DisplayChanged(display) => self.update_display(*display),
             ShellEvent::FullscreenChanged(hidden) => self.set_fullscreen_hidden(*hidden),
             _ => {}

@@ -3,7 +3,9 @@
 #[cfg(windows)]
 mod imp {
     use crate::layout::{MenuBarLayout, MenuItemId, RectDip, estimate_text_width_dip};
-    use macora_core::{AudioSnapshot, PowerSnapshot, Rgba, ThemeTokens};
+    use macora_core::{
+        AudioSnapshot, BluetoothSnapshot, NetworkSnapshot, PowerSnapshot, Rgba, ThemeTokens,
+    };
     use macora_windows::error::WinError;
     use macora_windows::graphics::{CompositionSurface, GraphicsContext, to_d2d_color};
     use macora_windows::window::to_wide_null;
@@ -43,6 +45,7 @@ mod imp {
         text_primary: ID2D1SolidColorBrush,
         text_secondary: ID2D1SolidColorBrush,
         icon: ID2D1SolidColorBrush,
+        icon_muted: ID2D1SolidColorBrush,
         accent: ID2D1SolidColorBrush,
         success: ID2D1SolidColorBrush,
         warning: ID2D1SolidColorBrush,
@@ -143,6 +146,7 @@ mod imp {
                 text_primary: mk(p.text_primary)?,
                 text_secondary: mk(p.text_secondary)?,
                 icon: mk(p.icon_tint)?,
+                icon_muted: mk(p.icon_tint.with_alpha(0.35))?,
                 accent: mk(p.accent)?,
                 success: mk(p.success)?,
                 warning: mk(p.warning)?,
@@ -191,6 +195,8 @@ mod imp {
             active: Option<MenuItemId>,
             power: PowerSnapshot,
             audio: AudioSnapshot,
+            network: &NetworkSnapshot,
+            bluetooth: BluetoothSnapshot,
         ) -> Result<(), WinError> {
             self.ensure_brushes(gfx, theme)?;
             // Pre-cache logo & speaker geometries outside BeginDraw if positions changed.
@@ -360,13 +366,27 @@ mod imp {
                             );
                         }
                         MenuItemId::Network => {
-                            draw_wifi_icon(dc, item.rect, &brushes.icon, &self.round_stroke);
+                            draw_wifi_icon(
+                                gfx,
+                                item.rect,
+                                network,
+                                &brushes.icon,
+                                &brushes.icon_muted,
+                                &self.round_stroke,
+                            );
                         }
                         MenuItemId::Bluetooth => {
-                            draw_bluetooth_icon(dc, item.rect, &brushes.icon, &self.round_stroke);
+                            let bt_brush = if bluetooth.connected_devices > 0 {
+                                &brushes.accent
+                            } else if bluetooth.enabled {
+                                &brushes.icon
+                            } else {
+                                &brushes.icon_muted
+                            };
+                            draw_bluetooth_icon(dc, item.rect, bt_brush, &self.round_stroke);
                         }
                         MenuItemId::Notifications => {
-                            draw_bell_icon(dc, item.rect, &brushes.icon, &self.round_stroke);
+                            draw_bell_icon(gfx, item.rect, &brushes.icon, &self.round_stroke);
                         }
                         MenuItemId::ControlCenter => {
                             draw_control_center_icon(
@@ -670,27 +690,57 @@ mod imp {
         }
     }
 
+    /// Authentic macOS Wi-Fi glyph: smooth concentric curved arcs scaled by live signal quality.
     unsafe fn draw_wifi_icon(
-        dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+        gfx: &GraphicsContext,
         rect: RectDip,
+        network: &NetworkSnapshot,
         brush: &ID2D1SolidColorBrush,
+        muted_brush: &ID2D1SolidColorBrush,
         stroke: &ID2D1StrokeStyle,
     ) {
+        let dc = &gfx.d2d_context;
         let cx = rect.x + rect.width * 0.5;
-        let cy = rect.y + rect.height * 0.5 + 3.8;
+        let cy = rect.y + rect.height * 0.5 + 4.4;
+        let bars = if !network.connected {
+            0
+        } else {
+            match network.signal_percent.unwrap_or(100) {
+                0..=25 => 1,
+                26..=60 => 2,
+                _ => 3,
+            }
+        };
+
         unsafe {
-            // Center signal dot.
             let dot = D2D1_ELLIPSE {
                 point: v2!(cx, cy),
-                radiusX: 1.4,
-                radiusY: 1.4,
+                radiusX: 1.35,
+                radiusY: 1.35,
             };
-            dc.FillEllipse(&dot, brush);
-            // Two minimalist curved V-arcs representing Wi-Fi waves.
-            dc.DrawLine(v2!(cx - 3.6, cy - 2.6), v2!(cx, cy - 4.4), brush, 1.35, stroke);
-            dc.DrawLine(v2!(cx + 3.6, cy - 2.6), v2!(cx, cy - 4.4), brush, 1.35, stroke);
-            dc.DrawLine(v2!(cx - 6.4, cy - 5.4), v2!(cx, cy - 8.2), brush, 1.35, stroke);
-            dc.DrawLine(v2!(cx + 6.4, cy - 5.4), v2!(cx, cy - 8.2), brush, 1.35, stroke);
+            dc.FillEllipse(&dot, if bars >= 1 { brush } else { muted_brush });
+
+            // 3 concentric circular wave arcs (authentic ~96° fan sweep).
+            let radii = [3.6f32, 6.5, 9.4];
+            let angle = 0.78f32; // ~45 deg from vertical
+            for (idx, r) in radii.iter().enumerate() {
+                let x0 = cx - r * angle.sin();
+                let y0 = cy - r * angle.cos();
+                let x1 = cx + r * angle.sin();
+                let y1 = cy - r * angle.cos();
+                let arc_brush = if (idx as u8) < bars { brush } else { muted_brush };
+                draw_arc(gfx, x0, y0, x1, y1, *r, arc_brush, stroke, 1.35);
+            }
+
+            if !network.connected {
+                dc.DrawLine(
+                    v2!(cx - 6.8, cy - 8.2),
+                    v2!(cx + 6.8, cy + 1.8),
+                    brush,
+                    1.35,
+                    stroke,
+                );
+            }
         }
     }
 
@@ -703,44 +753,65 @@ mod imp {
         let cx = rect.x + rect.width * 0.5;
         let cy = rect.y + rect.height * 0.5;
         unsafe {
-            dc.DrawLine(v2!(cx, cy - 6.0), v2!(cx, cy + 6.0), brush, 1.25, stroke);
-            dc.DrawLine(v2!(cx, cy - 6.0), v2!(cx + 3.6, cy - 2.8), brush, 1.25, stroke);
-            dc.DrawLine(v2!(cx + 3.6, cy - 2.8), v2!(cx - 3.2, cy + 2.8), brush, 1.25, stroke);
-            dc.DrawLine(v2!(cx, cy + 6.0), v2!(cx + 3.6, cy + 2.8), brush, 1.25, stroke);
-            dc.DrawLine(v2!(cx + 3.6, cy + 2.8), v2!(cx - 3.2, cy - 2.8), brush, 1.25, stroke);
+            dc.DrawLine(v2!(cx, cy - 5.8), v2!(cx, cy + 5.8), brush, 1.25, stroke);
+            dc.DrawLine(v2!(cx, cy - 5.8), v2!(cx + 3.4, cy - 2.9), brush, 1.25, stroke);
+            dc.DrawLine(v2!(cx + 3.4, cy - 2.9), v2!(cx - 3.0, cy + 2.7), brush, 1.25, stroke);
+            dc.DrawLine(v2!(cx, cy + 5.8), v2!(cx + 3.4, cy + 2.9), brush, 1.25, stroke);
+            dc.DrawLine(v2!(cx + 3.4, cy + 2.9), v2!(cx - 3.0, cy - 2.7), brush, 1.25, stroke);
         }
     }
 
+    /// Refined macOS-style notification bell dome silhouette.
     unsafe fn draw_bell_icon(
-        dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+        gfx: &GraphicsContext,
         rect: RectDip,
         brush: &ID2D1SolidColorBrush,
         stroke: &ID2D1StrokeStyle,
     ) {
+        let dc = &gfx.d2d_context;
         let cx = rect.x + rect.width * 0.5;
         let cy = rect.y + rect.height * 0.5;
         unsafe {
-            // Clean bell silhouette.
-            let body = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: cx - 4.0,
-                    top: cy - 5.2,
-                    right: cx + 4.0,
-                    bottom: cy + 2.8,
+            if let Ok(geom) = gfx.d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = geom.Open() {
+                    sink.BeginFigure(v2!(cx - 4.8, cy + 2.7), D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddLine(v2!(cx - 3.9, cy - 2.1));
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: v2!(cx + 3.9, cy - 2.1),
+                        size: D2D_SIZE_F {
+                            width: 3.9,
+                            height: 3.9,
+                        },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    });
+                    sink.AddLine(v2!(cx + 4.8, cy + 2.7));
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    dc.DrawGeometry(&geom, brush, 1.25, stroke);
+                }
+            }
+            // Top finial dot.
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: v2!(cx, cy - 6.3),
+                    radiusX: 0.9,
+                    radiusY: 0.9,
                 },
-                radiusX: 3.6,
-                radiusY: 3.6,
-            };
-            dc.DrawRoundedRectangle(&body, brush, 1.25, stroke);
-            // Flared rim.
-            dc.DrawLine(v2!(cx - 5.6, cy + 2.8), v2!(cx + 5.6, cy + 2.8), brush, 1.35, stroke);
-            // Clapper dot.
-            let clapper = D2D1_ELLIPSE {
-                point: v2!(cx, cy + 5.0),
-                radiusX: 1.3,
-                radiusY: 1.3,
-            };
-            dc.FillEllipse(&clapper, brush);
+                brush,
+            );
+            // Flared base brim.
+            dc.DrawLine(v2!(cx - 5.9, cy + 2.9), v2!(cx + 5.9, cy + 2.9), brush, 1.35, stroke);
+            // Clapper.
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: v2!(cx, cy + 5.1),
+                    radiusX: 1.35,
+                    radiusY: 1.35,
+                },
+                brush,
+            );
         }
     }
 

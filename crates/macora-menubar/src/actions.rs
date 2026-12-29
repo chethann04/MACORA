@@ -1,7 +1,7 @@
 //! Typed actions emitted by the Top Menu Bar and pure-Rust dropdown menu builders.
 
 use crate::layout::{ClockSnapshot, MenuItemId, format_active_app_name};
-use macora_core::{AudioSnapshot, PowerSnapshot, WindowEntry};
+use macora_core::{AudioSnapshot, BluetoothSnapshot, NetworkSnapshot, PowerSnapshot, WindowEntry};
 
 /// High-level action emitted when the user selects a Top Menu Bar item.
 /// Drained via `TopMenuBar::take_actions()` by `macora-shell`.
@@ -14,12 +14,15 @@ pub enum MenuBarAction {
     OpenSettings,
     OpenUrlOrShell(String),
     SetVolume(f32),
+    AdjustVolumeDelta(f32),
     ToggleMute,
     WindowMinimize(isize),
     WindowMaximize(isize),
     WindowClose(isize),
     ShowDesktop,
     OpenControlCenter,
+    ToggleControlCenter { anchor_x_px: i32, anchor_bottom_px: i32 },
+    ToggleVolumePopover { anchor_x_px: i32, anchor_bottom_px: i32 },
     OpenAbout,
     ExitRequested,
 }
@@ -44,6 +47,8 @@ pub struct MenuContext<'a> {
     pub foreground: Option<&'a WindowEntry>,
     pub power: PowerSnapshot,
     pub audio: AudioSnapshot,
+    pub network: &'a NetworkSnapshot,
+    pub bluetooth: BluetoothSnapshot,
     pub clock: &'a ClockSnapshot,
     pub is_dark: bool,
 }
@@ -326,9 +331,19 @@ pub fn build_dropdown_items(item: MenuItemId, ctx: &MenuContext<'_>) -> Vec<Drop
         }
 
         MenuItemId::Network => {
-            items.push(DropdownItem::Info {
-                label: "Network shortcut (live WLAN pending)".to_string(),
-            });
+            let status = if !ctx.network.adapter_present {
+                "No Wi-Fi adapter detected".to_string()
+            } else if ctx.network.connected {
+                match (ctx.network.ssid.as_deref(), ctx.network.signal_percent) {
+                    (Some(ssid), Some(sig)) => format!("Wi-Fi: {ssid} ({sig}%)"),
+                    (Some(ssid), None) => format!("Wi-Fi: {ssid} (Connected)"),
+                    (None, Some(sig)) => format!("Wi-Fi: Connected ({sig}%)"),
+                    (None, None) => "Wi-Fi: Connected".to_string(),
+                }
+            } else {
+                "Wi-Fi: Disconnected".to_string()
+            };
+            items.push(DropdownItem::Info { label: status });
             items.push(DropdownItem::Separator);
             push_action(
                 &mut items,
@@ -345,9 +360,19 @@ pub fn build_dropdown_items(item: MenuItemId, ctx: &MenuContext<'_>) -> Vec<Drop
         }
 
         MenuItemId::Bluetooth => {
-            items.push(DropdownItem::Info {
-                label: "Bluetooth shortcut (live radio pending)".to_string(),
-            });
+            let status = if !ctx.bluetooth.radio_present {
+                "Bluetooth: No adapter detected".to_string()
+            } else if ctx.bluetooth.connected_devices > 0 {
+                format!(
+                    "Bluetooth: On ({} connected)",
+                    ctx.bluetooth.connected_devices
+                )
+            } else if ctx.bluetooth.enabled {
+                "Bluetooth: On (No devices connected)".to_string()
+            } else {
+                "Bluetooth: Off".to_string()
+            };
+            items.push(DropdownItem::Info { label: status });
             items.push(DropdownItem::Separator);
             push_action(
                 &mut items,
@@ -444,6 +469,17 @@ mod tests {
             is_foreground: true,
             is_minimized: false,
         };
+        let net = NetworkSnapshot {
+            adapter_present: true,
+            connected: true,
+            ssid: Some("TestNet".into()),
+            signal_percent: Some(85),
+        };
+        let bt = BluetoothSnapshot {
+            radio_present: true,
+            enabled: true,
+            connected_devices: 1,
+        };
         let ctx = MenuContext {
             foreground: Some(&win),
             power: PowerSnapshot {
@@ -457,6 +493,8 @@ mod tests {
                 muted: false,
                 available: true,
             },
+            network: &net,
+            bluetooth: bt,
             clock: &clock,
             is_dark: true,
         };

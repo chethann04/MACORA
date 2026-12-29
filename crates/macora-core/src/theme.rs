@@ -129,16 +129,23 @@ impl ThemeTokens {
         let transparency_enabled = config.transparency_effects && system_transparency;
         let accent = parse_hex_color(&config.accent_color).unwrap_or(Rgba::from_u8(10, 132, 255, 255));
         let surface_alpha = if transparency_enabled {
-            config.glass_tint_opacity.clamp(0.35, 0.96)
+            config.glass_tint_opacity.clamp(0.30, 0.98)
         } else {
             0.98
         };
 
-        let palette = if is_dark {
+        let mut palette = if is_dark {
             GlassPalette::dark(accent, surface_alpha)
         } else {
             GlassPalette::light(accent, surface_alpha)
         };
+        if !config.glass_specular_rim {
+            palette.dock_highlight = Rgba::new(0.0, 0.0, 0.0, 0.0);
+        }
+        let bmul = config.glass_border_strength.clamp(0.0, 2.0);
+        palette.dock_border = palette.dock_border.with_alpha((palette.dock_border.a * bmul).clamp(0.0, 1.0));
+        palette.popover_border = palette.popover_border.with_alpha((palette.popover_border.a * bmul).clamp(0.0, 1.0));
+        palette.menubar_border = palette.menubar_border.with_alpha((palette.menubar_border.a * bmul).clamp(0.0, 1.0));
 
         let mut spacing = SpacingTokens::default();
         spacing.dock_corner_radius = config.corner_radius;

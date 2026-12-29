@@ -7,12 +7,17 @@
 
 pub mod appbar;
 pub mod audio;
+pub mod bluetooth;
+pub mod brightness;
+pub mod dpapi;
 pub mod dpi;
 pub mod dwm;
 pub mod error;
 pub mod graphics;
 pub mod hooks;
 pub mod hotkey;
+pub mod http;
+pub mod network;
 pub mod power;
 pub mod shell_apps;
 pub mod tray;

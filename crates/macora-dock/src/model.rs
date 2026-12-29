@@ -18,6 +18,8 @@ pub enum DockAction {
     },
     ActivateWindow(isize),
     OpenTrash,
+    ToggleControlCenter,
+    OpenNotifications,
     OpenFileLocation(String),
     TogglePin {
         app: PinnedApp,
@@ -38,6 +40,8 @@ pub enum DockItemKind {
     RunningOnly {
         entry: WindowEntry,
     },
+    ControlCenter,
+    Notifications,
     Trash,
 }
 
@@ -76,7 +80,7 @@ impl DockItem {
                     }
                 }),
             DockItemKind::RunningOnly { entry } => entry.exe_path.clone(),
-            DockItemKind::Trash => None,
+            DockItemKind::ControlCenter | DockItemKind::Notifications | DockItemKind::Trash => None,
         }
     }
 
@@ -85,7 +89,7 @@ impl DockItem {
         match &self.kind {
             DockItemKind::Pinned { running_hwnds, .. } => running_hwnds.first().copied(),
             DockItemKind::RunningOnly { entry } => Some(entry.hwnd),
-            DockItemKind::Trash => None,
+            DockItemKind::ControlCenter | DockItemKind::Notifications | DockItemKind::Trash => None,
         }
     }
 
@@ -95,6 +99,13 @@ impl DockItem {
 
     pub fn is_trash(&self) -> bool {
         matches!(self.kind, DockItemKind::Trash)
+    }
+
+    pub fn is_system_item(&self) -> bool {
+        matches!(
+            self.kind,
+            DockItemKind::ControlCenter | DockItemKind::Notifications | DockItemKind::Trash
+        )
     }
 }
 
@@ -294,7 +305,36 @@ pub fn build_dock_items(
         added_unpinned += 1;
     }
 
-    // Always append Trash / Recycle Bin after a divider.
+    // System tray-style section in the Dock: Control Center, Notifications, Recycle Bin.
+    let mut added_sys = false;
+    if config.show_control_center {
+        items.push(DockItem {
+            id: "sys:control_center".to_string(),
+            label: "Control Center".to_string(),
+            kind: DockItemKind::ControlCenter,
+            icon_key: None,
+            fallback_hint: Some("control_center".to_string()),
+            is_running: false,
+            is_foreground: false,
+            show_divider_before: !items.is_empty(),
+        });
+        added_sys = true;
+    }
+    if config.show_notifications {
+        items.push(DockItem {
+            id: "sys:notifications".to_string(),
+            label: "Notifications".to_string(),
+            kind: DockItemKind::Notifications,
+            icon_key: None,
+            fallback_hint: Some("notifications".to_string()),
+            is_running: false,
+            is_foreground: false,
+            show_divider_before: !added_sys && !items.is_empty(),
+        });
+        added_sys = true;
+    }
+
+    // Always append Trash / Recycle Bin.
     items.push(DockItem {
         id: "sys:trash".to_string(),
         label: "Recycle Bin".to_string(),
@@ -303,7 +343,7 @@ pub fn build_dock_items(
         fallback_hint: Some("trash".to_string()),
         is_running: false,
         is_foreground: false,
-        show_divider_before: !items.is_empty(),
+        show_divider_before: !added_sys && !items.is_empty(),
     });
 
     items
@@ -382,19 +422,21 @@ mod tests {
         ];
 
         let items = build_dock_items(&cfg, &windows, 2);
-        // 4 pinned + 2 capped unpinned + 1 Trash = 7
-        assert_eq!(items.len(), 7);
+        // 4 pinned + 2 capped unpinned + Control Center + Notifications + Trash = 9
+        assert_eq!(items.len(), 9);
         assert!(items[0].is_running);
         assert!(!items[0].is_foreground);
         assert!(!items[1].is_running);
-        assert!(!items[4].show_divider_before || items[4].id == "run:chrome");
         assert!(items[4].show_divider_before);
         assert_eq!(items[4].id, "run:chrome");
         assert!(items[4].is_foreground, "foreground Chrome window should win dedup");
         assert_eq!(items[5].id, "run:code");
         assert!(!items[5].show_divider_before);
-        assert!(items[6].is_trash());
+        assert_eq!(items[6].id, "sys:control_center");
         assert!(items[6].show_divider_before);
+        assert_eq!(items[7].id, "sys:notifications");
+        assert!(items[8].is_trash());
+        assert!(!items[8].show_divider_before);
     }
 
     #[test]

@@ -408,6 +408,16 @@ impl FloatingDock {
                 }
                 self.pending_actions.push(action);
             }
+            model::DockItemKind::ControlCenter => {
+                self.pending_actions.push(DockAction::ToggleControlCenter);
+            }
+            model::DockItemKind::Notifications => {
+                #[cfg(windows)]
+                if self.auto_execute_actions {
+                    let _ = macora_windows::shell_apps::launch_target("ms-actioncenter:", None);
+                }
+                self.pending_actions.push(DockAction::OpenNotifications);
+            }
             model::DockItemKind::Trash => {
                 #[cfg(windows)]
                 if self.auto_execute_actions {
@@ -430,6 +440,10 @@ impl FloatingDock {
                 }
                 DockAction::OpenTrash => {
                     let _ = macora_windows::shell_apps::launch_target(TRASH_TARGET, None);
+                }
+                DockAction::ToggleControlCenter => {}
+                DockAction::OpenNotifications => {
+                    let _ = macora_windows::shell_apps::launch_target("ms-actioncenter:", None);
                 }
                 DockAction::OpenFileLocation(path) => {
                     let arg = format!("/select,\"{path}\"");
@@ -1077,7 +1091,7 @@ mod win_impl {
             };
             let has_item = item.is_some();
             let is_pinned = item.as_ref().map(|i| i.is_pinned()).unwrap_or(false);
-            let is_trash = item.as_ref().map(|i| i.is_trash()).unwrap_or(false);
+            let is_sys = item.as_ref().map(|i| i.is_system_item()).unwrap_or(false);
             let file_loc = item.as_ref().and_then(|i| i.file_location_target());
             let file_exists = file_loc
                 .as_deref()
@@ -1104,7 +1118,7 @@ mod win_impl {
                         checked: false,
                     });
                 }
-                if !is_trash {
+                if !is_sys {
                     menu.push(MenuItem::Separator);
                     menu.push(MenuItem::Action {
                         id: MENU_TOGGLE_PIN,
@@ -1174,7 +1188,9 @@ mod win_impl {
                                     pin: true,
                                 });
                             }
-                            model::DockItemKind::Trash => {}
+                            model::DockItemKind::ControlCenter
+                            | model::DockItemKind::Notifications
+                            | model::DockItemKind::Trash => {}
                         }
                     }
                 }

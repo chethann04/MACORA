@@ -16,8 +16,8 @@ pub use animation::{
     ease_in_out_cubic, ease_out_cubic, ease_out_expo, lerp, smoothstep,
 };
 pub use events::{
-    AudioSnapshot, DisplayMetrics, EventBus, EventSender, ModuleId, ModuleState, PowerSnapshot,
-    ShellEvent, WindowEntry,
+    AudioSnapshot, BluetoothSnapshot, BrightnessSnapshot, DisplayMetrics, EventBus, EventSender,
+    ModuleId, ModuleState, NetworkSnapshot, PowerSnapshot, ShellEvent, WindowEntry,
 };
 pub use lifecycle::{MacoraModule, ModuleRegistry, ModuleStatusRecord, run_contained};
 pub use logging::{LogGuard, init_logging};

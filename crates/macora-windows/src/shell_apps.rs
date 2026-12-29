@@ -23,7 +23,7 @@ mod imp {
         SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGetFileInfoW,
         SHGetKnownFolderPath, ShellExecuteExW,
     };
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::Win32::UI::WindowsAndMessaging::{HICON, PrivateExtractIconsW, SW_SHOWNORMAL};
     use windows_core::{PCWSTR, w};
 
     /// Launch an executable, `.lnk` shortcut, `shell:AppsFolder\<AUMID>`, or URI (`ms-settings:`).
@@ -52,6 +52,42 @@ mod imp {
     pub fn open_path_in_default_app(path: &Path) -> Result<(), WinError> {
         let s = path.to_string_lossy();
         launch_target(&s, None)
+    }
+
+    /// Extract a high-resolution `HICON` (e.g. 128×128 or 256×256) via `PrivateExtractIconsW`,
+    /// falling back to `SHGetFileInfoW` (`SHGFI_LARGEICON`) for `.lnk`/`shell:` targets.
+    /// Caller owns the handle and must call `DestroyIcon` if non-zero.
+    pub fn extract_high_res_icon_handle(path_or_target: &str, size_px: i32) -> Option<isize> {
+        let mut buf = [0u16; 260];
+        let encoded: Vec<u16> = path_or_target.encode_utf16().collect();
+        if !encoded.is_empty() && encoded.len() < buf.len() {
+            buf[..encoded.len()].copy_from_slice(&encoded);
+            let mut hicon = [HICON::default()];
+            let mut icon_id: u32 = 0;
+            let count = unsafe {
+                PrivateExtractIconsW(
+                    &buf,
+                    0,
+                    size_px,
+                    size_px,
+                    Some(&mut hicon),
+                    Some(&mut icon_id),
+                    0,
+                )
+            };
+            if count > 0 && count != u32::MAX && !hicon[0].0.is_null() {
+                return Some(hicon[0].0 as isize);
+            }
+        }
+        extract_shell_icon_handle(path_or_target, true)
+    }
+
+    /// Lock the current Windows session via documented `LockWorkStation()`.
+    pub fn lock_workstation() -> Result<(), WinError> {
+        unsafe {
+            windows::Win32::System::Shutdown::LockWorkStation()
+                .map_err(|e| WinError::api("LockWorkStation", e.to_string()))
+        }
     }
 
     /// Extract an `HICON` handle via `SHGetFileInfoW` (caller owns and must `DestroyIcon` if non-zero).
@@ -129,5 +165,6 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    discover_start_menu_apps, extract_shell_icon_handle, launch_target, open_path_in_default_app,
+    discover_start_menu_apps, extract_high_res_icon_handle, extract_shell_icon_handle,
+    launch_target, lock_workstation, open_path_in_default_app,
 };

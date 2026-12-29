@@ -529,11 +529,15 @@ mod imp {
                 self.scratch_icons.reserve(items.len() - self.scratch_icons.capacity());
             }
             for item in items {
-                let bmp = item
-                    .icon_key
-                    .as_deref()
-                    .and_then(|k| self.icons.get_or_load(gfx, k));
-                if !item.is_trash() && bmp.is_none() {
+                let uses_builtin_vector = is_builtin_macos_vector_icon(item);
+                let bmp = if uses_builtin_vector || item.is_trash() {
+                    None
+                } else {
+                    item.icon_key
+                        .as_deref()
+                        .and_then(|k| self.icons.get_or_load(gfx, k))
+                };
+                if !item.is_trash() && !uses_builtin_vector && bmp.is_none() {
                     let _ = self.ensure_fallback_style(gfx, item);
                 }
                 self.scratch_icons.push(bmp);
@@ -646,6 +650,8 @@ mod imp {
 
                     if item.is_trash() {
                         draw_trash_icon(gfx, it_layout.icon_rect, brushes);
+                    } else if let Some(kind) = builtin_vector_kind(item) {
+                        draw_builtin_macos_icon(gfx, it_layout.icon_rect, kind, theme.palette.is_dark);
                     } else if let Some(ref bmp) = self.scratch_icons[i] {
                         let dst = to_d2d_rect(it_layout.icon_rect);
                         ctx.DrawBitmap(bmp, Some(&dst), 1.0, interp_mode, None, None);
@@ -824,6 +830,313 @@ mod imp {
                 (s * 0.032).max(1.0),
                 None::<&ID2D1StrokeStyle>,
             );
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum BuiltinIconKind {
+        Finder,
+        Terminal,
+        Settings,
+        Notes,
+        ControlCenter,
+        Notifications,
+    }
+
+    fn builtin_vector_kind(item: &DockItem) -> Option<BuiltinIconKind> {
+        let hint = item.fallback_hint.as_deref()?.to_ascii_lowercase();
+        if hint == "explorer" || hint == "finder" {
+            Some(BuiltinIconKind::Finder)
+        } else if hint == "terminal" || hint == "wt" || hint == "windowsterminal" {
+            Some(BuiltinIconKind::Terminal)
+        } else if hint == "settings" || hint == "systemsettings" {
+            Some(BuiltinIconKind::Settings)
+        } else if hint == "notepad" || hint == "notes" {
+            Some(BuiltinIconKind::Notes)
+        } else if hint == "control_center" {
+            Some(BuiltinIconKind::ControlCenter)
+        } else if hint == "notifications" {
+            Some(BuiltinIconKind::Notifications)
+        } else {
+            None
+        }
+    }
+
+    fn is_builtin_macos_vector_icon(item: &DockItem) -> bool {
+        builtin_vector_kind(item).is_some()
+    }
+
+    /// Draw razor-sharp original macOS-inspired Liquid Glass squircle icons for built-in apps.
+    unsafe fn draw_builtin_macos_icon(
+        gfx: &GraphicsContext,
+        rect: RectF,
+        kind: BuiltinIconKind,
+        _is_dark: bool,
+    ) {
+        let ctx = &gfx.d2d_context;
+        let s = rect.width.min(rect.height);
+        let sq = rect.inflate(-s * 0.04, -s * 0.04);
+        let r = s * 0.225;
+        let rounded = to_rounded(sq, r);
+        let cx = sq.center_x();
+        let cy = sq.center_y();
+
+        let fill_grad = |rect_in: RectF, rad: f32, top: Rgba, bot: Rgba| unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: to_d2d_color(top),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: to_d2d_color(bot),
+                },
+            ];
+            if let Ok(col) = ID2D1RenderTarget::CreateGradientStopCollection(
+                ctx,
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: v2(rect_in.x, rect_in.y),
+                    endPoint: v2(rect_in.x, rect_in.bottom()),
+                };
+                if let Ok(br) = ctx.CreateLinearGradientBrush(&props, None, &col) {
+                    ctx.FillRoundedRectangle(&to_rounded(rect_in, rad), &br);
+                    return;
+                }
+            }
+            if let Ok(sol) = ctx.CreateSolidColorBrush(&to_d2d_color(top), None) {
+                ctx.FillRoundedRectangle(&to_rounded(rect_in, rad), &sol);
+            }
+        };
+
+        unsafe {
+            match kind {
+                BuiltinIconKind::Finder => {
+                    // Iconic dual-tone blue & frosted pearl Finder-inspired squircle.
+                    fill_grad(
+                        sq,
+                        r,
+                        Rgba::from_u8(74, 174, 255, 255),
+                        Rgba::from_u8(20, 114, 232, 255),
+                    );
+                    // Right half soft pearl tint panel.
+                    let right_half = RectF::new(cx - s * 0.02, sq.y, sq.width * 0.5 + s * 0.02, sq.height);
+                    let clip_geom = to_rounded(right_half, r);
+                    if let Ok(pearl) =
+                        ctx.CreateSolidColorBrush(&to_d2d_color(Rgba::from_u8(232, 244, 255, 230)), None)
+                    {
+                        ctx.FillRoundedRectangle(&clip_geom, &pearl);
+                    }
+                    // Center seam & playful geometric nose ridge.
+                    if let Ok(line_b) =
+                        ctx.CreateSolidColorBrush(&to_d2d_color(Rgba::from_u8(16, 48, 96, 175)), None)
+                    {
+                        let sw = (s * 0.036).max(1.4);
+                        ctx.DrawLine(v2(cx, sq.y + sq.height * 0.14), v2(cx - s * 0.04, cy + s * 0.05), &line_b, sw, None::<&ID2D1StrokeStyle>);
+                        ctx.DrawLine(v2(cx - s * 0.04, cy + s * 0.05), v2(cx + s * 0.03, cy + s * 0.05), &line_b, sw, None::<&ID2D1StrokeStyle>);
+                        ctx.DrawLine(v2(cx, cy + s * 0.05), v2(cx, sq.bottom() - sq.height * 0.14), &line_b, sw, None::<&ID2D1StrokeStyle>);
+                        // Rounded eyes.
+                        let eye_r = (s * 0.042).max(1.5);
+                        ctx.FillEllipse(&D2D1_ELLIPSE { point: v2(cx - s * 0.18, cy - s * 0.11), radiusX: eye_r * 0.75, radiusY: eye_r * 1.45 }, &line_b);
+                        ctx.FillEllipse(&D2D1_ELLIPSE { point: v2(cx + s * 0.18, cy - s * 0.11), radiusX: eye_r * 0.75, radiusY: eye_r * 1.45 }, &line_b);
+                        // Gentle smile arc.
+                        if let Ok(smile) = gfx.d2d_factory.CreatePathGeometry() {
+                            if let Ok(sink) = smile.Open() {
+                                sink.BeginFigure(
+                                    v2(cx - s * 0.21, cy + s * 0.17),
+                                    windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+                                );
+                                sink.AddArc(&windows::Win32::Graphics::Direct2D::D2D1_ARC_SEGMENT {
+                                    point: v2(cx + s * 0.21, cy + s * 0.17),
+                                    size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F {
+                                        width: s * 0.28,
+                                        height: s * 0.22,
+                                    },
+                                    rotationAngle: 0.0,
+                                    sweepDirection: windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                                    arcSize: windows::Win32::Graphics::Direct2D::D2D1_ARC_SIZE_SMALL,
+                                });
+                                sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+                                let _ = sink.Close();
+                                ctx.DrawGeometry(&smile, &line_b, sw, None::<&ID2D1StrokeStyle>);
+                            }
+                        }
+                    }
+                }
+                BuiltinIconKind::Terminal => {
+                    // Rich anodized graphite bezel + dark slate screen.
+                    fill_grad(
+                        sq,
+                        r,
+                        Rgba::from_u8(168, 174, 186, 255),
+                        Rgba::from_u8(94, 100, 114, 255),
+                    );
+                    let screen = sq.inflate(-s * 0.055, -s * 0.055);
+                    fill_grad(
+                        screen,
+                        r * 0.78,
+                        Rgba::from_u8(34, 38, 46, 255),
+                        Rgba::from_u8(14, 16, 22, 255),
+                    );
+                    let sw = (s * 0.055).max(1.8);
+                    if let Ok(white) =
+                        ctx.CreateSolidColorBrush(&to_d2d_color(Rgba::from_u8(242, 246, 255, 250)), None)
+                    {
+                        let px = screen.x + screen.width * 0.20;
+                        let py = screen.y + screen.height * 0.28;
+                        ctx.DrawLine(v2(px, py), v2(px + s * 0.14, py + s * 0.10), &white, sw, None::<&ID2D1StrokeStyle>);
+                        ctx.DrawLine(v2(px + s * 0.14, py + s * 0.10), v2(px, py + s * 0.20), &white, sw, None::<&ID2D1StrokeStyle>);
+                    }
+                    if let Ok(green) =
+                        ctx.CreateSolidColorBrush(&to_d2d_color(Rgba::from_u8(58, 226, 134, 250)), None)
+                    {
+                        let ux = screen.x + screen.width * 0.42;
+                        let uy = screen.y + screen.height * 0.50;
+                        ctx.DrawLine(v2(ux, uy), v2(ux + s * 0.20, uy), &green, sw, None::<&ID2D1StrokeStyle>);
+                    }
+                }
+                BuiltinIconKind::Settings => {
+                    // Brushed metallic aluminum squircle with precision vector gear.
+                    fill_grad(
+                        sq,
+                        r,
+                        Rgba::from_u8(226, 230, 238, 255),
+                        Rgba::from_u8(148, 154, 166, 255),
+                    );
+                    if let Ok(gear_b) =
+                        ctx.CreateSolidColorBrush(&to_d2d_color(Rgba::from_u8(62, 68, 78, 245)), None)
+                    {
+                        let tooth_outer = s * 0.30;
+                        let tooth_w = (s * 0.11).max(3.0);
+                        for k in 0..8 {
+                            let ang = (k as f32) * core::f32::consts::FRAC_PI_4;
+                            let x1 = cx + ang.cos() * tooth_outer;
+                            let y1 = cy + ang.sin() * tooth_outer;
+                            ctx.DrawLine(v2(cx, cy), v2(x1, y1), &gear_b, tooth_w, None::<&ID2D1StrokeStyle>);
+                        }
+                        ctx.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: v2(cx, cy),
+                                radiusX: s * 0.23,
+                                radiusY: s * 0.23,
+                            },
+                            &gear_b,
+                        );
+                    }
+                    if let Ok(ring_b) =
+                        ctx.CreateSolidColorBrush(&to_d2d_color(Rgba::from_u8(192, 198, 210, 255)), None)
+                    {
+                        ctx.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: v2(cx, cy),
+                                radiusX: s * 0.13,
+                                radiusY: s * 0.13,
+                            },
+                            &ring_b,
+                        );
+                    }
+                    if let Ok(bore_b) =
+                        ctx.CreateSolidColorBrush(&to_d2d_color(Rgba::from_u8(74, 80, 92, 255)), None)
+                    {
+                        ctx.DrawEllipse(
+                            &D2D1_ELLIPSE {
+                                point: v2(cx, cy),
+                                radiusX: s * 0.10,
+                                radiusY: s * 0.10,
+                            },
+                            &bore_b,
+                            (s * 0.032).max(1.2),
+                            None::<&ID2D1StrokeStyle>,
+                        );
+                    }
+                }
+                BuiltinIconKind::Notes => {
+                    // Warm cream pad with golden amber top header & ruled lines.
+                    fill_grad(
+                        sq,
+                        r,
+                        Rgba::from_u8(255, 252, 240, 255),
+                        Rgba::from_u8(244, 238, 216, 255),
+                    );
+                    let header = RectF::new(sq.x, sq.y, sq.width, sq.height * 0.28);
+                    fill_grad(
+                        header,
+                        r * 0.85,
+                        Rgba::from_u8(255, 214, 72, 255),
+                        Rgba::from_u8(242, 178, 28, 255),
+                    );
+                    if let Ok(rule_b) =
+                        ctx.CreateSolidColorBrush(&to_d2d_color(Rgba::from_u8(196, 186, 162, 185)), None)
+                    {
+                        let sw = (s * 0.025).max(1.0);
+                        for row in 0..4 {
+                            let ly = sq.y + sq.height * (0.42 + row as f32 * 0.13);
+                            ctx.DrawLine(
+                                v2(sq.x + sq.width * 0.14, ly),
+                                v2(sq.right() - sq.width * 0.14, ly),
+                                &rule_b,
+                                sw,
+                                None::<&ID2D1StrokeStyle>,
+                            );
+                        }
+                    }
+                }
+                BuiltinIconKind::ControlCenter => {
+                    // Clean macOS-style frosted slate/blue squircle with dual toggle switches.
+                    fill_grad(
+                        sq,
+                        r,
+                        Rgba::from_u8(62, 138, 255, 255),
+                        Rgba::from_u8(28, 86, 224, 255),
+                    );
+                    if let Ok(white) = ctx.CreateSolidColorBrush(&to_d2d_color(Rgba::from_u8(255, 255, 255, 248)), None) {
+                        let pw = s * 0.50;
+                        let ph = s * 0.20;
+                        let lx = cx - pw * 0.5;
+                        let top_r = RectF::new(lx, cy - ph - s * 0.04, pw, ph);
+                        ctx.DrawRoundedRectangle(&to_rounded(top_r, ph * 0.5), &white, (s * 0.042).max(1.4), None::<&ID2D1StrokeStyle>);
+                        ctx.FillEllipse(&D2D1_ELLIPSE { point: v2(top_r.right() - ph * 0.52, top_r.center_y()), radiusX: ph * 0.34, radiusY: ph * 0.34 }, &white);
+                        let bot_r = RectF::new(lx, cy + s * 0.04, pw, ph);
+                        ctx.FillRoundedRectangle(&to_rounded(bot_r, ph * 0.5), &white);
+                        if let Ok(cut) = ctx.CreateSolidColorBrush(&to_d2d_color(Rgba::from_u8(34, 98, 232, 255)), None) {
+                            ctx.FillEllipse(&D2D1_ELLIPSE { point: v2(bot_r.x + ph * 0.52, bot_r.center_y()), radiusX: ph * 0.34, radiusY: ph * 0.34 }, &cut);
+                        }
+                    }
+                }
+                BuiltinIconKind::Notifications => {
+                    // Clean macOS-style coral-red squircle with crisp white notification bell.
+                    fill_grad(
+                        sq,
+                        r,
+                        Rgba::from_u8(255, 108, 92, 255),
+                        Rgba::from_u8(232, 58, 52, 255),
+                    );
+                    if let Ok(white) = ctx.CreateSolidColorBrush(&to_d2d_color(Rgba::from_u8(255, 255, 255, 250)), None) {
+                        let dome = RectF::new(cx - s * 0.16, cy - s * 0.21, s * 0.32, s * 0.32);
+                        ctx.FillRoundedRectangle(&to_rounded(dome, s * 0.14), &white);
+                        let brim = RectF::new(cx - s * 0.22, cy + s * 0.06, s * 0.44, (s * 0.07).max(2.5));
+                        ctx.FillRoundedRectangle(&to_rounded(brim, brim.height * 0.5), &white);
+                        ctx.FillEllipse(&D2D1_ELLIPSE { point: v2(cx, cy + s * 0.18), radiusX: s * 0.055, radiusY: s * 0.055 }, &white);
+                        ctx.FillEllipse(&D2D1_ELLIPSE { point: v2(cx, cy - s * 0.23), radiusX: s * 0.04, radiusY: s * 0.04 }, &white);
+                    }
+                }
+            }
+
+            // Crisp Liquid Glass outer rim highlight matching macOS Golden Gate sheen.
+            if let Ok(rim) =
+                ctx.CreateSolidColorBrush(&to_d2d_color(Rgba::from_u8(255, 255, 255, 110)), None)
+            {
+                ctx.DrawRoundedRectangle(
+                    &to_rounded(sq.inflate(-0.5, -0.5), r),
+                    &rim,
+                    1.0,
+                    None::<&ID2D1StrokeStyle>,
+                );
+            }
+            let _ = rounded;
         }
     }
 }
